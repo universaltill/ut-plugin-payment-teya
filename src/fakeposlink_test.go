@@ -73,7 +73,16 @@ type fakePOSLink struct {
 	refundCode int
 	calls      []string
 	cancelWins bool // a requested cancel ends the request CANCELLED
+	// pairing: POST /poslink/v1/epos/pairings is named by ADR-0261; the GET
+	// /pairings/{id} poll, PENDING/COMPLETED/EXPIRED and the answer shapes are
+	// ASSUMED, NOT DOCUMENTED (the ADR only names an events stream)
+	pairings    map[string]*fakePairing
+	pairByKey   map[string]*fakePairing
+	pairTapped  bool // the owner typed the code on the machine
+	pairExpired bool
 }
+
+type fakePairing struct{ ID, Code, Key string }
 
 func newFake(t *testing.T, clk *fakeClock) *fakePOSLink {
 	f := &fakePOSLink{clk: clk, reqs: map[string]*fakeRequest{}, byKey: map[string]*fakeRequest{},
@@ -124,6 +133,39 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.URL.Path
 	switch {
+	case r.Method == "POST" && p == "/poslink/v1/epos/pairings":
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" || len(key) > 64 {
+			js(400, map[string]any{})
+			return
+		}
+		if f.pairings == nil {
+			f.pairings, f.pairByKey = map[string]*fakePairing{}, map[string]*fakePairing{}
+		}
+		pr, ok := f.pairByKey[key]
+		if !ok {
+			n := len(f.pairings) + 1
+			pr = &fakePairing{ID: fmt.Sprintf("pair_%d", n), Code: fmt.Sprintf("%06d", 123450+n), Key: key}
+			f.pairings[pr.ID], f.pairByKey[key] = pr, pr
+		}
+		js(200, map[string]any{"pairing_id": pr.ID, "pairing_code": pr.Code, "expires_in": 600})
+	case r.Method == "GET" && strings.HasPrefix(p, "/poslink/v1/epos/pairings/"):
+		pr, ok := f.pairings[strings.TrimPrefix(p, "/poslink/v1/epos/pairings/")]
+		if !ok {
+			js(404, map[string]any{})
+			return
+		}
+		switch {
+		case f.pairExpired:
+			js(200, map[string]any{"pairing_id": pr.ID, "status": "EXPIRED"})
+		case f.pairTapped:
+			// Teya returns the store credentials ONCE here; the broker seals them
+			// and the plugin must never see them. The fake includes a canary.
+			js(200, map[string]any{"pairing_id": pr.ID, "status": "COMPLETED", "terminal_id": "term_test_1",
+				"client_id": "CANARY_CLIENT_ID", "client_secret": "CANARY_SECRET"})
+		default:
+			js(200, map[string]any{"pairing_id": pr.ID, "status": "PENDING"})
+		}
 	case r.Method == "POST" && p == "/poslink/v3/payment-requests":
 		key := r.Header.Get("Idempotency-Key")
 		if key == "" || len(key) > 64 {
@@ -229,6 +271,7 @@ type fakeBroker struct {
 	f       *fakePOSLink
 	down    bool // host cannot reach the broker at all
 	connect bool
+	leak    bool     // broker wrongly forwards credentials (plugin must drop them)
 	log     []string // ops seen (no bodies)
 	keys    []string // Idempotency-Key values sent to POSLink starts/refunds
 }
@@ -355,6 +398,46 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 			rows = append(rows, map[string]any{"id": t.ID, "label": t.Name, "online": t.Online, "busy": b.f.busyLocked(t.ID)})
 		}
 		return ret(map[string]any{"terminals": rows})
+	case opPairingStart:
+		st, out := b.http("POST", "/poslink/v1/epos/pairings", map[string]string{"Idempotency-Key": str("idempotency_key")}, map[string]any{})
+		switch {
+		case st == 0 || st >= 500:
+			return errBody("offline"), 20
+		case st == 429:
+			return errBody("rate_limited"), 12
+		case st/100 != 2:
+			return errBody("provider_unavailable"), 12
+		}
+		var r struct {
+			ID, Code string
+			Exp      int64
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(out, &raw)
+		r.ID, _ = raw["pairing_id"].(string)
+		r.Code, _ = raw["pairing_code"].(string)
+		e, _ := raw["expires_in"].(float64)
+		return ret(map[string]any{"pairing_id": r.ID, "pairing_code": r.Code, "expires_in": int64(e)})
+	case opPairingStatus:
+		st, out := b.http("GET", "/poslink/v1/epos/pairings/"+str("pairing_id"), nil, nil)
+		if st == 0 || st >= 500 {
+			return errBody("offline"), 20
+		}
+		if st == 404 {
+			return errBody("not_found"), 12
+		}
+		var raw map[string]any
+		_ = json.Unmarshal(out, &raw)
+		// the broker answers a neutral view and never forwards credentials
+		// ... except this fake can be told to leak, to prove the plugin filters.
+		view := map[string]any{"state": map[string]string{"PENDING": "pending", "COMPLETED": "paired", "EXPIRED": "expired"}[raw["status"].(string)]}
+		if view["state"] == "paired" {
+			view["terminal_id"] = raw["terminal_id"]
+			if b.leak {
+				view["client_secret"] = raw["client_secret"]
+			}
+		}
+		return ret(view)
 	case opRefund:
 		st, out := b.http("POST", "/poslink/v2/refunds", map[string]string{"Idempotency-Key": str("idempotency_key")},
 			map[string]any{"gateway_payment_id": str("transaction_ref"), "amount": num("amount_minor")})

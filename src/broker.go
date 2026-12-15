@@ -23,9 +23,12 @@ type clock interface {
 	sleep(time.Duration)
 }
 
-// Broker ops (ADR-0261 s1). pairing_* and status_of_connection belong to the
-// cloud and my.; the plugin never calls them.
+// Broker ops (ADR-0261 s1). status_of_connection and receipt_text belong to
+// the cloud and my.; the plugin never calls them. pairing_* serves the
+// till's Card readers page through the pairing hook (ADR-0261 s2).
 const (
+	opPairingStart  = "pairing_start"
+	opPairingStatus = "pairing_status"
 	opTerminalsList = "terminals_list"
 	opPaymentStart  = "payment_start"
 	opPaymentStatus = "payment_status"

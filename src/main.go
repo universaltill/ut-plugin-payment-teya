@@ -131,6 +131,10 @@ func main() {
 	case strings.HasSuffix(ev.Type, ".readers"):
 		_, _ = os.Stdout.Write(append(readersAnswer(b, p), '\n'))
 		os.Exit(0)
+	case strings.HasSuffix(ev.Type, ".pairing"):
+		p.EventID = ev.ID
+		_, _ = os.Stdout.Write(append(pairingAnswer(b, time.Now(), p), '\n'))
+		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".refund"):
 		ref, reason := refundMain(b, ev)
 		if reason != "" {

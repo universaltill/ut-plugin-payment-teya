@@ -76,6 +76,7 @@ type eventPayload struct {
 	ReaderKind         string        `json:"reader_kind"` // display only
 	Op                 string        `json:"op"`          // payment.teya.readers: "list" | "state"
 	Readers            []string      `json:"readers"`     // payment.teya.readers: refs to check
+	PairingID          string        `json:"pairing_id"`  // payment.teya.pairing status
 	OriginalPayments   []origPayment `json:"original_payments"`
 	EventID            string        `json:"-"` // set from the event envelope
 }
