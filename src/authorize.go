@@ -1,0 +1,341 @@
+package main
+
+// payment.teya.authorize (ADR-0261 s3, s5, s7): start a POSLink payment
+// request on the chosen machine through the broker, follow it to a final
+// status, and never decline by guess. The till kills an authorize call at 30 s
+// (ut-docs#6304), so: poll to pollBudget, then ask for a cancel (only a
+// request: `SUCCESSFUL` over `CANCELLING` is paid), re-read to hardDeadline.
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// The till kills authorize at 30 s and a broker call can take seconds: poll
+	// to 12 s, ask for a cancel, and start no call at or after 17 s (ADR-0261 s3).
+	pollBudget   = 12 * time.Second
+	hardDeadline = 17 * time.Second
+	pollInterval = time.Second
+
+	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
+	maxAttempts = 8
+	maxRefLen   = 128
+	maxMerchRef = 100
+
+	declineUnknown      = "outcome_unknown"
+	declineTransport    = "transport_unavailable"
+	declineCancelled    = "cancelled"
+	declineTimeout      = "reader_timeout"
+	declineNoReader     = "reader_not_bound"
+	declineCurrency     = "currency_unsupported"
+	declineInvalidAmt   = "invalid_amount"
+	declineAuthFailed   = "teya_auth_failed"
+	declineBusy         = "terminal_busy"
+	declineOffline      = "reader_offline"
+	declineCardDeclined = "card_declined"
+)
+
+// Teya payment-request statuses we rely on. Everything else (CREATED,
+// IN_PROGRESS, ...) is "not final yet". The names of the early states are
+// UNVERIFIED (ADR-0261 [U]); only the final ones matter here.
+const (
+	stSuccessful = "SUCCESSFUL"
+	stFailed     = "FAILED"
+	stCancelled  = "CANCELLED"
+)
+
+type payStatus struct {
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	Reason         string `json:"status_reason"`
+	AmountMinor    int64  `json:"amount_minor"`
+	TipMinor       int64  `json:"tip_minor"`
+	TransactionRef string `json:"transaction_ref"`
+	AuthCode       string `json:"auth_code"`
+}
+
+type outcome struct {
+	approved bool
+	ref      string
+	auth     string
+	tip      int64
+	reason   string
+}
+
+func refused(reason string) outcome { return outcome{reason: reason} }
+
+// brokerDecline maps a broker refusal. ONLY a code that proves nothing was
+// started may decline; every other code (offline, failed, http_5xx, a new one)
+// is outcome_unknown: core reports a lost reply as {"error":{"code":"offline"}},
+// not as a host error, and the request may already be on the machine.
+func brokerDecline(code string) string {
+	switch code {
+	case "terminal_busy":
+		return declineBusy
+	case "terminal_offline":
+		return declineOffline
+	case "unauthorized", "unauthenticated":
+		return declineAuthFailed
+	case "mode_mismatch":
+		return "reader_mode_mismatch"
+	case "not_onboarded", "not_configured", "disabled", "provider_unavailable",
+		"invalid_amount", "currency_mismatch", "currency_unsupported",
+		"device_role_forbidden", "device_role_unrecorded", "insecure_endpoint",
+		"invalid_reader":
+		return code
+	}
+	return declineUnknown
+}
+
+// declineReason maps a final FAILED status to a standard decline code. The
+// Teya reason strings are UNVERIFIED (ADR-0261 [U], question 7): matching is
+// by substring and anything unmapped is a plain card decline, because Teya
+// said the payment failed (never decline on silence; that is outcome_unknown).
+func declineReason(r string) string {
+	r = strings.ToLower(r)
+	switch {
+	case strings.Contains(r, "insufficient"):
+		return "insufficient_funds"
+	case strings.Contains(r, "expired"):
+		return "expired_card"
+	case strings.Contains(r, "pin"):
+		return "pin_required"
+	case strings.Contains(r, "terminal"), strings.Contains(r, "communication"), strings.Contains(r, "timeout"):
+		return "terminal_error"
+	}
+	return declineCardDeclined
+}
+
+// ---- attempt records: one bounded key ----
+
+type attempt struct {
+	Event string `json:"e"`
+	Seq   int    `json:"s"`
+	ID    string `json:"id,omitempty"` // Teya payment request id once acknowledged
+	At    int64  `json:"at"`
+}
+
+func loadAttempts(kv kvStore) []attempt {
+	var l []attempt
+	_ = json.Unmarshal([]byte(kv.get(attemptsKey)), &l)
+	return l
+}
+
+func findAttempt(kv kvStore, event string) (attempt, bool) {
+	for _, a := range loadAttempts(kv) {
+		if a.Event == event && event != "" {
+			return a, true
+		}
+	}
+	return attempt{}, false
+}
+
+func putAttempt(kv kvStore, a attempt) error {
+	list := make([]attempt, 0, maxAttempts)
+	for _, o := range loadAttempts(kv) {
+		if o.Event != a.Event {
+			list = append(list, o)
+		}
+	}
+	list = append(list, a)
+	if len(list) > maxAttempts {
+		list = list[len(list)-maxAttempts:]
+	}
+	b, _ := json.Marshal(list)
+	return kv.put(attemptsKey, b)
+}
+
+// ---- the flow ----
+
+type request struct {
+	Event    string // the till's authorize event id (stable across a re-tap of Pay)
+	Reader   string
+	Amount   int64
+	Currency string
+}
+
+type charger struct {
+	b     brokerAPI
+	clk   clock
+	kv    kvStore
+	req   request
+	start time.Time
+}
+
+func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
+
+func (c *charger) status(id string) (*payStatus, string) {
+	raw, ok := call(c.b, opPaymentStatus, map[string]string{"id": id})
+	if !ok {
+		return nil, ""
+	}
+	if code := errCode(raw); code != "" {
+		return nil, code
+	}
+	var s payStatus
+	if json.Unmarshal(raw, &s) != nil || s.Status == "" {
+		return nil, ""
+	}
+	return &s, ""
+}
+
+// isLostReply: the broker could not get Teya's answer (core's own codes).
+func isLostReply(raw []byte) bool {
+	switch errCode(raw) {
+	case "offline", "failed", "timeout":
+		return true
+	}
+	return strings.HasPrefix(errCode(raw), "http_5")
+}
+
+func (c *charger) paid(s *payStatus) outcome {
+	ref := s.TransactionRef
+	if ref == "" {
+		ref = s.ID
+	}
+	if len(ref) > maxRefLen {
+		ref = ref[:maxRefLen]
+	}
+	if s.AmountMinor != 0 && s.AmountMinor-s.TipMinor < c.req.Amount {
+		// Teya captured less than the sale: never approve the full amount, never
+		// decline money that moved. Pending: a manager settles it.
+		logf("teya: amount_mismatch for %s", maskRef(ref))
+		return refused(declineUnknown)
+	}
+	return outcome{approved: true, ref: ref, auth: s.AuthCode, tip: s.TipMinor}
+}
+
+func (c *charger) run() outcome {
+	r := c.req
+	if r.Amount <= 0 {
+		return refused(declineInvalidAmt)
+	}
+	if strings.TrimSpace(r.Currency) == "" {
+		return refused(declineCurrency)
+	}
+	if r.Reader == "" {
+		return refused(declineNoReader) // no setting to fall back to
+	}
+	if !validReaderID(r.Reader) {
+		return refused(declineInvalidReader)
+	}
+
+	if r.Event == "" {
+		return refused("terminal_start_failed") // a constant key would replay an old sale
+	}
+
+	seq := 0
+	id := ""
+	if a, ok := findAttempt(c.kv, r.Event); ok {
+		// The till re-sends the same event id when the cashier taps Pay again:
+		// settle the earlier request before creating another (ut-docs#1762).
+		seq, id = a.Seq, a.ID
+		if id != "" {
+			s, code := c.status(id)
+			switch {
+			case s != nil && s.Status == stSuccessful:
+				return c.paid(s)
+			case s != nil && (s.Status == stFailed || s.Status == stCancelled):
+				seq++ // a finished request is never reused: a new key
+				id = ""
+			case s == nil:
+				_ = code
+				return refused(declineUnknown) // no answer is never a decline
+			}
+		}
+	}
+	if id == "" {
+		o, started := c.startRequest(seq)
+		if !started {
+			return o
+		}
+		id = o.ref
+	}
+	return c.follow(id)
+}
+
+// startRequest creates the payment request. started=false carries the final
+// outcome (nothing charged, or unknown); started=true carries the request id in
+// outcome.ref.
+func (c *charger) startRequest(seq int) (outcome, bool) {
+	r := c.req
+	if err := putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix()}); err != nil {
+		// Not fatal: the key is deterministic, so a retry replays the same request.
+		logf("teya: attempt record refused: %v", err)
+	}
+	body := map[string]any{
+		"idempotency_key":    idemKey(r.Event, strconv.Itoa(seq)),
+		"terminal_id":        r.Reader,
+		"amount_minor":       r.Amount,
+		"currency":           strings.ToUpper(r.Currency),
+		"merchant_reference": idemKey("ref", r.Event, strconv.Itoa(seq)),
+	}
+	raw, ok := call(c.b, opPaymentStart, body)
+	if !ok || isLostReply(raw) {
+		// The reply was lost: Teya may hold the request. Repeat the SAME start
+		// once: the Idempotency-Key makes Teya replay the request it already
+		// has (or create it if it never arrived). No second answer = unknown
+		// (pending), never a decline.
+		raw, ok = call(c.b, opPaymentStart, body)
+		if !ok || isLostReply(raw) {
+			return refused(declineUnknown), false
+		}
+	}
+	if code := errCode(raw); code != "" {
+		return refused(brokerDecline(code)), false
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &created) != nil || created.ID == "" {
+		return refused(declineUnknown), false
+	}
+	_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, ID: created.ID, At: c.clk.now().Unix()})
+	return outcome{ref: created.ID}, true
+}
+
+func (c *charger) follow(id string) outcome {
+	for c.elapsed() < pollBudget {
+		if s, code := c.status(id); s != nil {
+			switch s.Status {
+			case stSuccessful:
+				return c.paid(s)
+			case stFailed:
+				return refused(declineReason(s.Reason))
+			case stCancelled:
+				return refused(declineCancelled)
+			}
+		} else if code != "" {
+			logf("teya: status poll error %s", code) // transient: keep polling
+		}
+		c.clk.sleep(pollInterval)
+	}
+	// Out of time: ask for a cancel (only a request), then read what happened.
+	_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
+	for {
+		if s, _ := c.status(id); s != nil {
+			switch s.Status {
+			case stSuccessful:
+				return c.paid(s) // paid wins over cancel
+			case stFailed:
+				return refused(declineReason(s.Reason))
+			case stCancelled:
+				return refused(declineTimeout)
+			}
+		}
+		if c.elapsed() >= hardDeadline {
+			return refused(declineUnknown) // pending, never declined by guess
+		}
+		c.clk.sleep(pollInterval)
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}

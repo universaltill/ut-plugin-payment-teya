@@ -1,0 +1,49 @@
+{
+  "id": "com.universaltill.payment-teya",
+  "name": "Teya Card Terminal",
+  "version": "0.1.0",
+  "description": "Take card payments on your Teya card machine. The till sends the amount to your paired Teya machine through the Universal Till cloud (Teya POSLink); the customer taps or inserts the card on the machine. No card data and no Teya key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Teya Go and Lite have no printer: the receipt prints from the till.",
+  "author": "Universal Till",
+  "website": "https://universaltill.com",
+  "canonical_type": "payment",
+  "runtime": "wasm",
+  "device_arch": "any",
+  "min_pos_version": "0.36.3",
+  "permissions": [
+    "pos.tender",
+    "events:receive",
+    "net:payment_broker",
+    "storage"
+  ],
+  "locales": [
+    "en-US"
+  ],
+  "entries": [
+    {
+      "type": "payment",
+      "key": "teya",
+      "label": "Card (Teya)",
+      "sort_order": 5,
+      "trigger_event": "payment.teya.requested"
+    }
+  ],
+  "entrypoint": "./bin/plugin.wasm",
+  "hooks": [
+    {
+      "event": "payment.teya.authorize",
+      "action": "teya.authorize"
+    },
+    {
+      "event": "payment.teya.requested",
+      "action": "teya.settled"
+    },
+    {
+      "event": "payment.teya.refund",
+      "action": "teya.refund"
+    },
+    {
+      "event": "payment.teya.readers",
+      "action": "teya.readers"
+    }
+  ]
+}
