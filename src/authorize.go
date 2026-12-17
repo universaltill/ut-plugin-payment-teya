@@ -19,6 +19,11 @@ const (
 	pollBudget   = 12 * time.Second
 	hardDeadline = 17 * time.Second
 	pollInterval = time.Second
+	// The till kills a payment handler at 30 s (gate) and bounds one relay call
+	// at 15 s. A call is made only when a whole one still fits before gateLimit;
+	// otherwise the outcome is unknown at once (review P1).
+	relayCallMax = 15 * time.Second
+	gateLimit    = 29 * time.Second
 
 	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
 	maxAttempts = 8
@@ -38,9 +43,9 @@ const (
 	declineCardDeclined = "card_declined"
 )
 
-// Teya payment-request statuses we rely on. Everything else (CREATED,
-// IN_PROGRESS, ...) is "not final yet". The names of the early states are
-// UNVERIFIED (ADR-0261 [U]); only the final ones matter here.
+// Teya payment-request statuses we rely on (sandbox-proven 2026-12-16: NEW >
+// IN_PROGRESS > SUCCESSFUL, CANCELLING > CANCELLED, FAILED). Everything else
+// is "not final yet".
 const (
 	stSuccessful = "SUCCESSFUL"
 	stFailed     = "FAILED"
@@ -167,7 +172,13 @@ type charger struct {
 
 func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
 
+// canCall: a whole relay call still fits before the till's gate kill.
+func (c *charger) canCall() bool { return c.elapsed()+relayCallMax <= gateLimit }
+
 func (c *charger) status(id string) (*payStatus, string) {
+	if !c.canCall() {
+		return nil, ""
+	}
 	raw, ok := call(c.b, opPaymentStatus, map[string]string{"id": id})
 	if !ok {
 		return nil, ""
@@ -219,8 +230,8 @@ func (c *charger) run() outcome {
 	if r.Reader == "" {
 		return refused(declineNoReader) // no setting to fall back to
 	}
-	if !validReaderID(r.Reader) {
-		return refused(declineInvalidReader)
+	if _, ok := teyaTerminal(r.Reader); !ok {
+		return refused(declineInvalidReader) // not a machine id this plugin listed
 	}
 
 	if r.Event == "" {
@@ -273,12 +284,18 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		"currency":           strings.ToUpper(r.Currency),
 		"merchant_reference": idemKey("ref", r.Event, strconv.Itoa(seq)),
 	}
+	if !c.canCall() {
+		return refused(declineUnknown), false // no time for a whole call: never start one
+	}
 	raw, ok := call(c.b, opPaymentStart, body)
 	if !ok || isLostReply(raw) {
 		// The reply was lost: Teya may hold the request. Repeat the SAME start
 		// once: the Idempotency-Key makes Teya replay the request it already
 		// has (or create it if it never arrived). No second answer = unknown
 		// (pending), never a decline.
+		if !c.canCall() {
+			return refused(declineUnknown), false // the repeat must fit before the gate kill
+		}
 		raw, ok = call(c.b, opPaymentStart, body)
 		if !ok || isLostReply(raw) {
 			return refused(declineUnknown), false
@@ -314,8 +331,13 @@ func (c *charger) follow(id string) outcome {
 		c.clk.sleep(pollInterval)
 	}
 	// Out of time: ask for a cancel (only a request), then read what happened.
-	_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
+	if c.canCall() {
+		_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
+	}
 	for {
+		if !c.canCall() {
+			return refused(declineUnknown) // pending: a read could outlive the gate
+		}
 		if s, _ := c.status(id); s != nil {
 			switch s.Status {
 			case stSuccessful:

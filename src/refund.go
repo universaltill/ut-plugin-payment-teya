@@ -8,6 +8,7 @@ package main
 import (
 	"encoding/json"
 	"strconv"
+	"time"
 )
 
 const (
@@ -80,10 +81,18 @@ func planLegs(p eventPayload) ([]refundLeg, string) {
 	return []refundLeg{{ref, p.Amount}}, ""
 }
 
+// Teya's refund answer is synchronous but may say PENDING; there is no
+// endpoint to read a refund later, so the SAME request (same key, same body) is
+// repeated until it says SUCCESS or FAILURE (documented, createRefundV2).
+const (
+	refundRepeats = 5
+	refundWait    = 2 * time.Second
+)
+
 // refundMain runs the plan. A refund failing after an earlier leg went through
 // is refund_partial; a retry with the same event id replays the done legs
 // (Idempotency-Key is per event + leg + amount).
-func refundMain(b brokerAPI, ev event) (string, string) {
+func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 	p := ev.Payload
 	legs, reason := planLegs(p)
 	if reason != "" {
@@ -92,12 +101,18 @@ func refundMain(b brokerAPI, ev event) (string, string) {
 	done := 0
 	last := ""
 	for _, l := range legs {
-		raw, ok := call(b, opRefund, map[string]any{
-			"idempotency_key": idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
-			"transaction_ref": l.ref,
-			"amount_minor":    l.amount,
-			"currency":        p.Currency,
-		})
+		req := map[string]any{
+			"idempotency_key":    idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
+			"merchant_reference": shortRef("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
+			"transaction_ref":    l.ref, // the payment's gateway_payment_id
+			"amount_minor":       l.amount,
+			"currency":           p.Currency,
+		}
+		raw, ok := call(b, opRefund, req)
+		for i := 1; i < refundRepeats && ok && errCode(raw) == "" && refundStatus(raw) == "PENDING"; i++ {
+			clk.sleep(refundWait)
+			raw, ok = call(b, opRefund, req)
+		}
 		fail := ""
 		switch code := errCode(raw); {
 		case !ok:
@@ -112,9 +127,11 @@ func refundMain(b brokerAPI, ev event) (string, string) {
 			switch {
 			case json.Unmarshal(raw, &r) != nil:
 				fail = declineUnknown
-			case r.Status == "FAILED" || r.Status == "DECLINED":
+			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
+			// PENDING; never the payment words.
+			case r.Status == "FAILURE":
 				fail = declineRefundFailed
-			case r.Status != stSuccessful: // pending or unclear: money may move
+			case r.Status != "SUCCESS": // PENDING or unclear: money may move
 				fail = declineUnknown
 			default:
 				last = r.ID
@@ -134,13 +151,24 @@ func refundMain(b brokerAPI, ev event) (string, string) {
 	return last, ""
 }
 
+// refundStatus is the status word of a refund answer.
+func refundStatus(raw []byte) string {
+	var r struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(raw, &r)
+	return r.Status
+}
+
 func refundDecline(code string) string {
 	switch code {
-	case "refund_denied", "card_required", "not_refundable":
+	case "refund_denied", "card_required", "not_refundable", "foreign_payment", "no_dispatch":
 		return declineRefundDenied
+	case "invalid_amount":
+		return declineBadRefundAmt // core's or the cloud's ceiling: nothing was sent
 	case "unauthorized", "unauthenticated":
 		return declineAuthFailed
-	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch":
+	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
 		return code
 	}
 	return declineUnknown // offline/failed/5xx: never claim "failed" without proof

@@ -34,23 +34,21 @@ type listedReader struct {
 	State    string `json:"state"`
 }
 
-// terminalInfo is the broker's neutral terminal view. No serial number, TID
-// or merchant id is carried: the broker drops them.
+// terminalInfo is the translated terminal (broker.go): the registry id and the
+// shop's own name for the machine. No serial number, TID, model or merchant id.
 type terminalInfo struct {
-	ID     string `json:"id"`
-	Label  string `json:"label"`
-	Online bool   `json:"online"`
-	Busy   bool   `json:"busy"` // a payment request is in progress on it
+	ID    string `json:"id"`
+	Label string `json:"label"`
 }
 
-func stateOf(t terminalInfo) string {
-	switch {
-	case !t.Online:
-		return "offline"
-	case t.Busy:
+// Teya says nothing about a machine being on or off line (the terminals list
+// has no such field), so a listed machine is "unknown" (stays selectable)
+// unless a payment request is in progress on it: then it is "busy".
+func stateOf(busy bool) string {
+	if busy {
 		return "busy"
 	}
-	return "ready"
+	return "unknown"
 }
 
 // stateReason maps a broker error to a reader state and reason.
@@ -64,6 +62,33 @@ func stateReason(code string) (state, reason string) {
 	return "unknown", code
 }
 
+// activeStatuses: a payment request in one of these is still on the machine.
+var activeStatuses = []string{"NEW", "IN_PROGRESS", "CANCELLING"}
+
+// busyTerminals: the store's machines with a payment request in progress
+// (payment_list by status, one call per status, the store id added by the
+// cloud). A failed read marks nothing busy: busy is never guessed.
+func busyTerminals(b brokerAPI) map[string]bool {
+	busy := map[string]bool{}
+	for _, st := range activeStatuses {
+		raw, ok := call(b, opPaymentList, map[string]string{"status": st, "transaction_type": "SALE", "limit": "50"})
+		if !ok || errCode(raw) != "" {
+			continue
+		}
+		var r struct {
+			Items []struct {
+				TerminalID string `json:"terminal_id"`
+			} `json:"items"`
+		}
+		if json.Unmarshal(raw, &r) == nil {
+			for _, it := range r.Items {
+				busy[it.TerminalID] = true
+			}
+		}
+	}
+	return busy
+}
+
 // readerStates answers with ONE terminals_list call for all refs (core gives
 // the hook about 3 s in total), not one call per reader.
 func readerStates(b brokerAPI, refs []string) []readerState {
@@ -71,18 +96,18 @@ func readerStates(b brokerAPI, refs []string) []readerState {
 		refs = refs[:maxReaders]
 	}
 	out := make([]readerState, 0, len(refs))
-	var terms map[string]terminalInfo
+	var terms, busy map[string]bool
 	listed, listErr := false, ""
 	for _, ref := range refs {
 		rs := readerState{ReaderID: ref, State: "unknown"}
-		if !validReaderID(ref) {
+		if _, ok := teyaTerminal(ref); !ok {
 			rs.Reason = declineInvalidReader
 			out = append(out, rs)
 			continue
 		}
 		if !listed {
 			listed = true
-			terms = map[string]terminalInfo{}
+			terms = map[string]bool{}
 			raw, ok := call(b, opTerminalsList, struct{}{})
 			switch {
 			case !ok:
@@ -95,15 +120,17 @@ func readerStates(b brokerAPI, refs []string) []readerState {
 				}
 				if json.Unmarshal(raw, &r) == nil {
 					for _, t := range r.Terminals {
-						terms[t.ID] = t
+						terms[t.ID] = true
 					}
 				}
+				busy = busyTerminals(b)
 			}
 		}
-		if listErr != "" {
+		switch {
+		case listErr != "":
 			rs.State, rs.Reason = stateReason(listErr)
-		} else if t, ok := terms[ref]; ok {
-			rs.State = stateOf(t)
+		case terms[ref]:
+			rs.State = stateOf(busy[ref])
 		}
 		out = append(out, rs)
 	}
@@ -132,7 +159,7 @@ func listReaders(b brokerAPI) ([]listedReader, string) {
 		if !validReaderID(t.ID) {
 			continue
 		}
-		rows = append(rows, listedReader{ReaderID: t.ID, Label: t.Label, State: stateOf(t)})
+		rows = append(rows, listedReader{ReaderID: t.ID, Label: t.Label, State: stateOf(false)})
 	}
 	return rows, ""
 }
