@@ -1,19 +1,31 @@
 package main
 
-// The plugin's only route to Teya: core's payment broker (ADR-0261). The
-// plugin holds no Teya credential and builds no Teya URL; every call is
-// `payment_provider_call("teya", op, body)` and the cloud talks to POSLink.
-// Untagged so `go test` covers it; main.go (wasip1) wires the host.
+// The plugin's only route to Teya: core's payment_provider_call through the
+// Universal Till cloud relay (ADR-0261, ADR-0265 s1, card 8548). The plugin
+// holds no Teya credential and builds no Teya URL: it sends POSLink's own
+// request bodies as relay ops the manifest's connect.relay block lists, and
+// the cloud adds the store's credential and the store id. Core adds the
+// payment binding (the amount it is charging, the most a tender can refund);
+// the plugin never does.
+//
+// This file is the translation layer: the payment flow (authorize.go,
+// refund.go, readers.go) speaks small semantic ops; call() turns each one into
+// a relay request {params, query, body, idempotency_key} and maps POSLink's
+// answer {status, body} back. Untagged so `go test` covers it; main.go
+// (wasip1) wires the host.
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
+	"strings"
 	"time"
 )
 
-// brokerAPI: rc < 0 is a host code (-2 not permitted, -3 internal/oversize,
-// -4 bad args); otherwise the body is the broker's JSON answer.
+// brokerAPI is the host function: rc < 0 is a host code (-2 not permitted,
+// -3 internal/oversize, -4 bad args); otherwise the body is core's answer,
+// the cloud relay's {status, body} or {"error":{"code":"..."}}.
 type brokerAPI interface {
 	providerCall(provider, op string, body []byte) ([]byte, int32)
 }
@@ -23,15 +35,19 @@ type clock interface {
 	sleep(time.Duration)
 }
 
-// Broker ops (ADR-0261 s1). pairing_* and status_of_connection belong to the
-// cloud and my.; the plugin never calls them.
+// Semantic ops, each the name of a relay op in manifest.json connect.relay.
+// Pairing is NOT a payment op: it goes through payment_connect (pairview.go).
 const (
 	opTerminalsList = "terminals_list"
 	opPaymentStart  = "payment_start"
 	opPaymentStatus = "payment_status"
 	opPaymentCancel = "payment_cancel"
+	opPaymentList   = "payment_list"
 	opRefund        = "refund"
 )
+
+// eposInstanceID names this till software to Teya (documented field, max 100).
+const eposInstanceID = "universal-till"
 
 type brokerError struct {
 	Error struct {
@@ -39,7 +55,7 @@ type brokerError struct {
 	} `json:"error"`
 }
 
-// errCode is the code of a broker failure answer, "" for none.
+// errCode is the code of a failure answer, "" for none.
 func errCode(raw []byte) string {
 	var e brokerError
 	if json.Unmarshal(raw, &e) != nil {
@@ -48,19 +64,269 @@ func errCode(raw []byte) string {
 	return e.Error.Code
 }
 
-// call marshals body, calls the broker and reports a transport failure
-// (host code < 0 or an empty answer) as ok=false. A broker error answer is
-// ok=true with the code in errCode(raw).
-func call(b brokerAPI, op string, body any) (raw []byte, ok bool) {
-	in, err := json.Marshal(body)
+func errBody(code string) []byte { return []byte(`{"error":{"code":"` + code + `"}}`) }
+
+// call runs one semantic op through the relay. ok=false: no answer at all (a
+// host code or an empty or unreadable reply), so the outcome is unknown. An
+// answer that proves a refusal is ok=true with the code in errCode(raw).
+func call(b brokerAPI, op string, in any) (raw []byte, ok bool) {
+	j, err := json.Marshal(in)
 	if err != nil {
 		return nil, false
 	}
-	out, rc := b.providerCall("teya", op, in)
+	var m map[string]any
+	_ = json.Unmarshal(j, &m)
+	env, bad := toRelay(op, m)
+	if bad != "" {
+		return errBody(bad), true // refused here: nothing was sent
+	}
+	req, err := json.Marshal(env)
+	if err != nil {
+		return nil, false
+	}
+	out, rc := b.providerCall("teya", op, req)
+	if rc == -2 || rc == -4 {
+		// Core refused before it sent anything (not permitted, or unreadable
+		// arguments): a clean refusal, never a lost reply (review P2).
+		return errBody("not_configured"), true
+	}
 	if rc < 0 || len(out) == 0 {
 		return nil, false
 	}
-	return out, true
+	if code := errCode(out); code != "" {
+		return errBody(relayCode(code)), true
+	}
+	var a struct {
+		Status int             `json:"status"`
+		Body   json.RawMessage `json:"body"`
+	}
+	if json.Unmarshal(out, &a) != nil || a.Status == 0 {
+		return nil, false
+	}
+	return fromRelay(op, a.Status, a.Body), true
+}
+
+// relayCode maps a refusal by core or the cloud relay (never Teya's) to the
+// semantic code the flow reads. Only a code that proves nothing was sent may
+// become a decline; the rest is "offline" (a lost reply: outcome unknown).
+func relayCode(code string) string {
+	switch code {
+	case "provider_unavailable", "internal_error":
+		return "offline" // the request may have reached Teya
+	case "token_unavailable", "rate_limited", "invalid_request":
+		return "provider_unavailable" // refused before anything was sent
+	case "binding_mismatch":
+		return "invalid_amount"
+	case "not_connected", "needs_reconnect", "not_supported", "op_not_allowed", "mode_unknown", "not_enrolled":
+		return "not_configured"
+	}
+	return code // core's own (offline, foreign_payment, ...) and the role refusals
+}
+
+// relayEnv is the request core forwards to the cloud relay.
+type relayEnv struct {
+	Params         map[string]string `json:"params,omitempty"`
+	Query          map[string]string `json:"query,omitempty"`
+	Body           map[string]any    `json:"body,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+}
+
+func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+func num(m map[string]any, k string) int64  { f, _ := m[k].(float64); return int64(f) }
+
+// toRelay builds the POSLink request of a semantic op. bad != "" refuses it
+// before any call.
+func toRelay(op string, m map[string]any) (relayEnv, string) {
+	switch op {
+	case opPaymentStart:
+		term, ok := teyaTerminal(str(m, "terminal_id"))
+		if !ok {
+			return relayEnv{}, "invalid_reader"
+		}
+		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: map[string]any{
+			"terminal_id": term,
+			"requested_amount": map[string]any{
+				"amount": num(m, "amount_minor"), "currency": strings.ToUpper(str(m, "currency")), "tip": 0,
+			},
+			"transaction_type":   "SALE",
+			"merchant_reference": str(m, "merchant_reference"),
+			"epos_instance_id":   eposInstanceID,
+		}}, ""
+	case opPaymentStatus:
+		return relayEnv{Params: map[string]string{"id": str(m, "id")}}, ""
+	case opPaymentCancel:
+		return relayEnv{Params: map[string]string{"id": str(m, "id")}, Body: map[string]any{"status": "CANCELLING"}}, ""
+	case opPaymentList:
+		q := map[string]string{}
+		for _, k := range []string{"status", "transaction_type", "limit"} {
+			if v := str(m, k); v != "" {
+				q[k] = v
+			}
+		}
+		if ref := str(m, "terminal_id"); ref != "" {
+			term, ok := teyaTerminal(ref)
+			if !ok {
+				return relayEnv{}, "invalid_reader"
+			}
+			q["terminal_id"] = term
+		}
+		return relayEnv{Query: q}, ""
+	case opTerminalsList:
+		return relayEnv{}, ""
+	case opRefund:
+		body := map[string]any{
+			"transaction_id":     str(m, "transaction_ref"), // the payment's gateway_payment_id
+			"amount":             num(m, "amount_minor"),
+			"merchant_reference": str(m, "merchant_reference"),
+		}
+		if c := str(m, "currency"); c != "" {
+			body["currency"] = strings.ToUpper(c)
+		}
+		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: body}, ""
+	}
+	return relayEnv{}, "op_not_allowed"
+}
+
+// teyaFail maps a non-2xx POSLink answer: refused (nothing done) or lost.
+func teyaFail(op string, status int, body json.RawMessage) []byte {
+	var e struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &e)
+	switch {
+	case status == 401 || status == 403 && op != opRefund:
+		return errBody("unauthorized")
+	case status == 403:
+		return errBody("refund_denied")
+	case status == 409 && op == opPaymentStart:
+		return errBody("terminal_busy")
+	case status == 404 && op == opPaymentStart:
+		return errBody("terminal_offline") // no such machine: nothing created
+	case status == 404 && op == opRefund:
+		return errBody("not_refundable") // TRANSACTION_NOT_FOUND: nothing refunded
+	case status == 404:
+		return errBody("not_found")
+	case status == 400 && op == opRefund && e.Code == "UNKNOWN":
+		// Teya: a refund with the same key may still be processing. Repeat it.
+		return []byte(`{"status":"PENDING"}`)
+	case status == 400 && strings.Contains(e.Code, "CURRENCY"):
+		return errBody("currency_unsupported")
+	case status == 400 && op == opRefund:
+		return errBody("not_refundable")
+	case status == 400 || status == 422 || status == 429:
+		return errBody("provider_unavailable") // refused: nothing created
+	}
+	return errBody("offline") // 5xx, 408, anything else: the outcome is unknown
+}
+
+// fromRelay maps POSLink's answer to the semantic answer the flow reads.
+func fromRelay(op string, status int, body json.RawMessage) []byte {
+	if status < 200 || status > 299 {
+		return teyaFail(op, status, body)
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil || m == nil {
+		return []byte(`{}`) // no readable answer: the flow treats it as unknown
+	}
+	out := map[string]any{}
+	switch op {
+	case opPaymentStart:
+		out["id"], out["status"] = str(m, "payment_request_id"), str(m, "status")
+	case opPaymentStatus:
+		out["id"], out["status"] = str(m, "payment_request_id"), str(m, "status")
+		out["status_reason"], out["progress_status"] = str(m, "status_reason"), str(m, "progress_status")
+		out["transaction_ref"] = str(m, "gateway_payment_id") // the refund reference
+		if ra, ok := m["requested_amount"].(map[string]any); ok {
+			tip := num(ra, "tip")
+			// [U] whether amount includes the tip; with no tip (the till never
+			// asks for one yet, #7108) both readings agree.
+			out["amount_minor"], out["tip_minor"] = num(ra, "amount")+tip, tip
+		}
+		if md, ok := m["metadata"].(map[string]any); ok {
+			if pd, ok := md["payment_method_details"].(map[string]any); ok {
+				out["auth_code"] = truncate(str(pd, "authorisation_code"), 16)
+				if c, ok := pd["card"].(map[string]any); ok {
+					out["card_brand"], out["last4"] = truncate(str(c, "brand"), 24), truncate(str(c, "last4"), 4)
+				}
+			}
+		}
+	case opPaymentCancel:
+		out["status"] = str(m, "status")
+	case opPaymentList:
+		items := []map[string]any{}
+		list, _ := m["payment_requests"].([]any)
+		for _, it := range list {
+			r, _ := it.(map[string]any)
+			if r == nil || len(items) >= maxReaders*4 {
+				continue
+			}
+			ref, ok := readerRef(str(r, "terminal_id"))
+			if !ok {
+				continue
+			}
+			items = append(items, map[string]any{"terminal_id": ref, "status": str(r, "status")})
+		}
+		out["items"] = items
+	case opTerminalsList:
+		rows := []map[string]any{}
+		list, _ := m["terminals"].([]any)
+		for _, it := range list {
+			t, _ := it.(map[string]any)
+			if t == nil {
+				continue
+			}
+			// Only the id and the shop's own name for it: never the serial
+			// number, the device model or anything else.
+			ref, ok := readerRef(str(t, "terminal_id"))
+			if !ok {
+				continue
+			}
+			rows = append(rows, map[string]any{"id": ref, "label": truncate(str(t, "terminal_name"), 80)})
+		}
+		out["terminals"] = rows
+	case opRefund:
+		out["id"], out["status"] = str(m, "transaction_id"), str(m, "status")
+		out["status_reason"], out["transaction_type"] = str(m, "status_reason"), str(m, "transaction_type")
+	}
+	j, _ := json.Marshal(out)
+	return j
+}
+
+// ---- reader ids ----
+//
+// Core's card reader registry keeps a reader id of the shape
+// <prefix>_<letters and digits> (cardreaders.IsReaderID). Teya's terminal ids
+// are UUIDs (documented) and may be other short strings, so they are carried
+// reversibly: a UUID as "tu_" + its 32 hex digits, a plain alphanumeric id as
+// "tr_" + the id. Any other id cannot be carried and is not listed.
+
+var (
+	uuidRe  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	alnumRe = regexp.MustCompile(`^[A-Za-z0-9]{1,61}$`)
+	hex32Re = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// readerRef is the registry id of a Teya terminal id.
+func readerRef(terminalID string) (string, bool) {
+	switch {
+	case uuidRe.MatchString(terminalID):
+		return "tu_" + strings.ToLower(strings.ReplaceAll(terminalID, "-", "")), true
+	case alnumRe.MatchString(terminalID):
+		return "tr_" + terminalID, true
+	}
+	return "", false
+}
+
+// teyaTerminal is the Teya terminal id of a registry id (readerRef reversed).
+func teyaTerminal(ref string) (string, bool) {
+	switch {
+	case strings.HasPrefix(ref, "tu_") && hex32Re.MatchString(ref[3:]):
+		h := ref[3:]
+		return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:], true
+	case strings.HasPrefix(ref, "tr_") && alnumRe.MatchString(ref[3:]):
+		return ref[3:], true
+	}
+	return "", false
 }
 
 // idemKey makes a Teya Idempotency-Key (max 64 chars) from any id: the event
@@ -73,4 +339,9 @@ func idemKey(parts ...string) string {
 		h.Write([]byte{0})
 	}
 	return "ut-" + hex.EncodeToString(h.Sum(nil))[:40]
+}
+
+// shortRef is a refund's merchant_reference (Teya: at most 30 characters).
+func shortRef(parts ...string) string {
+	return "ur-" + idemKey(parts...)[3:27]
 }

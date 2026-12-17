@@ -1,19 +1,23 @@
 {
   "id": "com.universaltill.payment-teya",
   "name": "Teya Card Terminal",
-  "version": "0.1.0",
-  "description": "Take card payments on your Teya card machine. The till sends the amount to your paired Teya machine through the Universal Till cloud (Teya POSLink); the customer taps or inserts the card on the machine. No card data and no Teya key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Teya Go and Lite have no printer: the receipt prints from the till.",
+  "version": "0.3.0",
+  "description": "Take card payments on your Teya card machine. The till sends the amount to your paired Teya machine through the Universal Till cloud (Teya POSLink); the customer taps or inserts the card on the machine. No card data and no Teya key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Teya Go and Lite have no printer: the receipt prints from the till. Pair the machine from the till (Settings, Payments, Card readers): the till shows a six-digit code and a manager PIN starts and ends the pairing; type the code on the machine under Menu, POS integrations.",
   "author": "Universal Till",
   "website": "https://universaltill.com",
   "canonical_type": "payment",
   "runtime": "wasm",
   "device_arch": "any",
-  "min_pos_version": "0.36.3",
+  "min_pos_version": "0.43.0",
+  "countries": ["GB"],
+  "markets": ["GB"],
   "permissions": [
     "pos.tender",
     "events:receive",
     "net:payment_broker",
-    "storage"
+    "storage",
+    "ui:page",
+    "ui:slot:payments.providers"
   ],
   "locales": [
     "en-US"
@@ -24,7 +28,25 @@
       "key": "teya",
       "label": "Card (Teya)",
       "sort_order": 5,
-      "trigger_event": "payment.teya.requested"
+      "trigger_event": "payment.teya.requested",
+      "config": {
+        "connect": {
+          "source_setting": "credential_source",
+          "custody": "relay",
+          "relay_refund": {
+            "op": "refund",
+            "ref": "/transaction_id"
+          }
+        }
+      }
+    },
+    {
+      "type": "page",
+      "key": "setup",
+      "label": "payment_teya.pairing.title",
+      "route": "/plugin/com.universaltill.payment-teya/setup",
+      "view": "com.universaltill.payment-teya.setup",
+      "slot": "payments.providers"
     }
   ],
   "entrypoint": "./bin/plugin.wasm",
@@ -44,6 +66,184 @@
     {
       "event": "payment.teya.readers",
       "action": "teya.readers"
+    },
+    {
+      "event": "ui.view.ask",
+      "action": "setup.view"
+    },
+    {
+      "event": "ui.action.ask",
+      "action": "setup.action"
     }
-  ]
+  ],
+  "settings": [
+    {
+      "key": "credential_source",
+      "default_value": "none",
+      "scope": "global",
+      "label": "payment_teya.credential_source.label",
+      "help": "payment_teya.credential_source.help"
+    }
+  ],
+  "connect": {
+    "provider": "teya",
+    "flow": "pairing_code",
+    "custody": "relay",
+    "labels": {
+      "name": "Teya"
+    },
+    "partner_secrets": [
+      "client_secret"
+    ],
+    "partner_params": [
+      "client_id"
+    ],
+    "client_auth": "basic",
+    "scopes": [
+      "epos_pairing"
+    ],
+    "call_auth": {
+      "kind": "per_grant_client_pair"
+    },
+    "token": {
+      "access": "/access_token",
+      "expires_in": "/expires_in"
+    },
+    "environments": {
+      "test": {
+        "mode": "test",
+        "token_url": "https://id.teya.xyz/oauth/v2/oauth-token",
+        "api_base": "https://api.teya.xyz",
+        "hosts": [
+          "id.teya.xyz",
+          "api.teya.xyz"
+        ]
+      },
+      "live": {
+        "mode": "live",
+        "token_url": "https://id.teya.com/oauth/v2/oauth-token",
+        "api_base": "https://api.teya.com",
+        "hosts": [
+          "id.teya.com",
+          "api.teya.com"
+        ]
+      }
+    },
+    "pairing": {
+      "kind": "provider_code",
+      "transport": "sse",
+      "start": {
+        "method": "POST",
+        "path": "/poslink/v1/epos/pairings",
+        "auth": "partner_token",
+        "encoding": "json",
+        "idempotency_header": "Idempotency-Key",
+        "form": {
+          "name": "Universal Till"
+        }
+      },
+      "status": {
+        "method": "GET",
+        "path": "/poslink/v1/epos/pairings/{pairing_id}/events",
+        "auth": "partner_token"
+      },
+      "pairing_id": "/pairing_id",
+      "user_code": "/user_code",
+      "expires_at": "/expires_at",
+      "state": "/status",
+      "states": {
+        "PAIRED": "connected",
+        "EXPIRED": "expired",
+        "CANCELLED": "cancelled"
+      },
+      "terminal_id": "/terminal_id",
+      "account_id": "/store_id",
+      "ttl_s": 600,
+      "one_time_result": {
+        "client_id": "/client_id",
+        "client_secret": "/client_secret",
+        "scopes": "/scopes"
+      }
+    },
+    "relay": {
+      "payment_start": {
+        "method": "POST",
+        "path": "/poslink/v3/payment-requests",
+        "body_max": 4096,
+        "idempotency_header": "Idempotency-Key",
+        "roles": [
+          "main",
+          "additional"
+        ],
+        "binding": "authorize",
+        "amount": "/requested_amount/amount",
+        "currency": "/requested_amount/currency",
+        "account_field": "store_id"
+      },
+      "payment_status": {
+        "method": "GET",
+        "path": "/poslink/v3/payment-requests/{param:id}",
+        "transport": "sse",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "payment_cancel": {
+        "method": "PATCH",
+        "path": "/poslink/v2/payment-requests/{param:id}",
+        "body_max": 256,
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "payment_list": {
+        "method": "GET",
+        "path": "/poslink/v2/payment-requests",
+        "query": [
+          "terminal_id",
+          "status",
+          "transaction_type",
+          "start_date_time",
+          "end_date_time",
+          "limit",
+          "offset",
+          "sort"
+        ],
+        "account_query": "store_id",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "terminals_list": {
+        "method": "GET",
+        "path": "/poslink/v2/stores/{account}/terminals",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "receipt_text": {
+        "method": "GET",
+        "path": "/poslink/v3/payment-requests/{param:id}/receipt-text",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "refund": {
+        "method": "POST",
+        "path": "/poslink/v2/refunds",
+        "body_max": 2048,
+        "idempotency_header": "Idempotency-Key",
+        "roles": [
+          "main"
+        ],
+        "binding": "refund",
+        "amount": "/amount"
+      }
+    }
+  }
 }

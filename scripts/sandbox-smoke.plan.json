@@ -1,0 +1,340 @@
+{
+  "steps": [
+    {
+      "name": "terminals",
+      "op": "terminals_list",
+      "expect": [
+        200
+      ],
+      "print_keys": true
+    },
+    {
+      "name": "pay",
+      "op": "payment_start",
+      "idempotency": true,
+      "body": {
+        "terminal_id": "${terminal}",
+        "requested_amount": {
+          "amount": 100,
+          "currency": "GBP",
+          "tip": 0
+        },
+        "transaction_type": "SALE",
+        "merchant_reference": "${ref}",
+        "epos_instance_id": "${eposid}"
+      },
+      "binding": {
+        "amount_minor": 100,
+        "currency": "GBP"
+      },
+      "expect": [
+        200,
+        201
+      ],
+      "capture": {
+        "pr1": "/payment_request_id"
+      },
+      "print": [
+        "/status"
+      ],
+      "print_keys": true
+    },
+    {
+      "name": "pay_status",
+      "op": "payment_status",
+      "needs": [
+        "pr1"
+      ],
+      "params": {
+        "id": "${pr1}"
+      },
+      "prompt": "On the mock app: pay GBP 1.00 with 'Mastercard ****0037 MTIP-4 [Magstripe]' (Succeed reading? ticked).",
+      "poll": {
+        "pointer": "/status",
+        "until": [
+          "SUCCESSFUL",
+          "FAILED",
+          "CANCELLED"
+        ],
+        "every_s": 2,
+        "max_s": 180
+      },
+      "expect": [
+        200
+      ],
+      "capture": {
+        "gw1": "/gateway_payment_id"
+      },
+      "print": [
+        "/status",
+        "/status_reason",
+        "/progress_status",
+        "/requested_amount/tip",
+        "/transaction_type"
+      ],
+      "print_keys": true
+    },
+    {
+      "name": "receipt_text",
+      "op": "receipt_text",
+      "needs": [
+        "pr1"
+      ],
+      "params": {
+        "id": "${pr1}"
+      },
+      "expect": [
+        200
+      ],
+      "print_keys": true,
+      "optional": true
+    },
+    {
+      "name": "list_recent",
+      "op": "payment_list",
+      "query": {
+        "terminal_id": "${terminal}",
+        "transaction_type": "SALE",
+        "limit": "5"
+      },
+      "expect": [
+        200
+      ],
+      "print_keys": true,
+      "optional": true
+    },
+    {
+      "name": "pay_to_cancel",
+      "op": "payment_start",
+      "idempotency": true,
+      "body": {
+        "terminal_id": "${terminal}",
+        "requested_amount": {
+          "amount": 101,
+          "currency": "GBP",
+          "tip": 0
+        },
+        "transaction_type": "SALE",
+        "merchant_reference": "${ref}c",
+        "epos_instance_id": "${eposid}"
+      },
+      "binding": {
+        "amount_minor": 101,
+        "currency": "GBP"
+      },
+      "expect": [
+        200,
+        201
+      ],
+      "capture": {
+        "pr2": "/payment_request_id"
+      },
+      "print": [
+        "/status"
+      ]
+    },
+    {
+      "name": "cancel",
+      "op": "payment_cancel",
+      "needs": [
+        "pr2"
+      ],
+      "params": {
+        "id": "${pr2}"
+      },
+      "prompt": "Do NOT touch the mock app: the till cancels this one before a card is read.",
+      "body": {
+        "status": "CANCELLING"
+      },
+      "expect": [
+        200
+      ],
+      "print": [
+        "/status"
+      ],
+      "print_keys": true
+    },
+    {
+      "name": "cancel_status",
+      "op": "payment_status",
+      "needs": [
+        "pr2"
+      ],
+      "params": {
+        "id": "${pr2}"
+      },
+      "poll": {
+        "pointer": "/status",
+        "until": [
+          "SUCCESSFUL",
+          "FAILED",
+          "CANCELLED"
+        ],
+        "every_s": 2,
+        "max_s": 90
+      },
+      "expect": [
+        200
+      ],
+      "print": [
+        "/status",
+        "/status_reason"
+      ]
+    },
+    {
+      "name": "refund",
+      "op": "refund",
+      "needs": [
+        "gw1"
+      ],
+      "idempotency": true,
+      "body": {
+        "transaction_id": "${gw1}",
+        "amount": 100,
+        "currency": "GBP",
+        "merchant_reference": "${ref}r"
+      },
+      "binding": {
+        "max_refund_minor": 100
+      },
+      "poll": {
+        "pointer": "/status",
+        "until": [
+          "SUCCESS",
+          "FAILURE"
+        ],
+        "every_s": 3,
+        "max_s": 60
+      },
+      "expect": [
+        200,
+        201
+      ],
+      "print": [
+        "/status",
+        "/status_reason",
+        "/transaction_type",
+        "/issuer_result/response_code"
+      ],
+      "print_keys": true,
+      "prompt": "Refund of the GBP 1.00 sale is ONLINE (no card). If the machine asks for the manager PIN, enter it (sandbox test PIN)."
+    },
+    {
+      "name": "decline",
+      "op": "payment_start",
+      "idempotency": true,
+      "optional": true,
+      "body": {
+        "terminal_id": "${terminal}",
+        "requested_amount": {
+          "amount": 102,
+          "currency": "GBP",
+          "tip": 0
+        },
+        "transaction_type": "SALE",
+        "merchant_reference": "${ref}d",
+        "epos_instance_id": "${eposid}"
+      },
+      "binding": {
+        "amount_minor": 102,
+        "currency": "GBP"
+      },
+      "expect": [
+        200,
+        201
+      ],
+      "capture": {
+        "pr3": "/payment_request_id"
+      }
+    },
+    {
+      "name": "decline_status",
+      "op": "payment_status",
+      "needs": [
+        "pr3"
+      ],
+      "params": {
+        "id": "${pr3}"
+      },
+      "optional": true,
+      "prompt": "On the mock app: pay GBP 1.02 with the card 'DECLINED Test - Teya BA Card VISA ****4982 [Magstripe]'.",
+      "poll": {
+        "pointer": "/status",
+        "until": [
+          "SUCCESSFUL",
+          "FAILED",
+          "CANCELLED"
+        ],
+        "every_s": 2,
+        "max_s": 180
+      },
+      "expect": [
+        200
+      ],
+      "print": [
+        "/status",
+        "/status_reason",
+        "/progress_status"
+      ],
+      "print_keys": true
+    },
+    {
+      "name": "readfail",
+      "op": "payment_start",
+      "idempotency": true,
+      "optional": true,
+      "body": {
+        "terminal_id": "${terminal}",
+        "requested_amount": {
+          "amount": 103,
+          "currency": "GBP",
+          "tip": 0
+        },
+        "transaction_type": "SALE",
+        "merchant_reference": "${ref}f",
+        "epos_instance_id": "${eposid}"
+      },
+      "binding": {
+        "amount_minor": 103,
+        "currency": "GBP"
+      },
+      "expect": [
+        200,
+        201
+      ],
+      "capture": {
+        "pr4": "/payment_request_id"
+      }
+    },
+    {
+      "name": "readfail_status",
+      "op": "payment_status",
+      "needs": [
+        "pr4"
+      ],
+      "params": {
+        "id": "${pr4}"
+      },
+      "optional": true,
+      "prompt": "On the mock app: pay GBP 1.03 with 'Succeed reading?' UNTICKED (a card read failure), then let it time out or cancel on the machine.",
+      "poll": {
+        "pointer": "/status",
+        "until": [
+          "SUCCESSFUL",
+          "FAILED",
+          "CANCELLED"
+        ],
+        "every_s": 2,
+        "max_s": 180
+      },
+      "expect": [
+        200
+      ],
+      "print": [
+        "/status",
+        "/status_reason",
+        "/progress_status"
+      ]
+    }
+  ]
+}

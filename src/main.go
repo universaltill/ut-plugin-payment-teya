@@ -125,6 +125,9 @@ func main() {
 	ev := parseEvent(raw)
 	p := ev.Payload
 	b := hostBroker{}
+	if strings.HasPrefix(ev.Type, "ui.") { // the pairing card (slot payments.providers)
+		uiMain(raw)
+	}
 	switch {
 	case strings.HasSuffix(ev.Type, ".requested"):
 		os.Exit(0) // post-sale notice: core already holds transaction_ref
@@ -132,7 +135,7 @@ func main() {
 		_, _ = os.Stdout.Write(append(readersAnswer(b, p), '\n'))
 		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".refund"):
-		ref, reason := refundMain(b, ev)
+		ref, reason := refundMain(b, realClock{}, ev)
 		if reason != "" {
 			decline(p.Amount, p.Currency, reason)
 		}
