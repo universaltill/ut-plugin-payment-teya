@@ -897,8 +897,11 @@ func TestManifestConnectDescriptorDraft(t *testing.T) {
 			t.Errorf("descriptor contains %q", bad)
 		}
 	}
-	if regexp.MustCompile(`"(client_secret|client_id|token|password)":"[^/]`).MatchString(s) {
-		t.Errorf("a credential-looking value in the descriptor (only JSON pointers are allowed): %s", s)
+	// A value is a JSON pointer ("/x") or a {template} the cloud fills in at
+	// call time (the revoke form: {pair:client_id}, {token}); never a literal.
+	if regexp.MustCompile(`"(client_secret|client_id|token|password)":"[^/{]`).MatchString(s) ||
+		regexp.MustCompile(`"(client_secret|client_id|token|password)":"\{[^}]*[^}\w:]`).MatchString(s) {
+		t.Errorf("a credential-looking value in the descriptor (only JSON pointers or {templates} are allowed): %s", s)
 	}
 	sec := fmt.Sprint(c["partner_secrets"])
 	if sec != "[client_secret]" || fmt.Sprint(c["partner_params"]) != "[client_id]" {

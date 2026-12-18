@@ -30,6 +30,11 @@ const (
 	maxRowText      = 200 // our own bound; Teya states none
 	maxTabItems     = 100 // UpdateTabRequest.tab_item_data
 	maxMoney        = int64(1) << 50
+	// maxRelayBody is the most the cloud's connect block lets one relayed body
+	// be (manifest.json body_max; the cloud parser caps it at 16384). A basket,
+	// receipt or tab update that would marshal larger is refused here, before
+	// any call, so nothing is sent that the cloud would refuse anyway.
+	maxRelayBody = 16384
 )
 
 var (
@@ -56,6 +61,11 @@ func okAnswer(m map[string]any) []byte {
 // run sends one built request. A refusal that proves nothing was sent keeps its
 // code; no answer at all is "offline" (unknown).
 func run(b brokerAPI, op string, env relayEnv) (map[string]any, string) {
+	if env.Body != nil {
+		if j, err := json.Marshal(env.Body); err != nil || len(j) > maxRelayBody {
+			return nil, "too_large" // refused before any call: nothing was sent
+		}
+	}
 	in := map[string]any{"params": env.Params, "query": env.Query, "body": env.Body, "idempotency_key": env.IdempotencyKey}
 	raw, ok := call(b, op, in)
 	if !ok {

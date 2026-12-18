@@ -553,3 +553,27 @@ func TestExtraAnswerRefusesAnUnknownKind(t *testing.T) {
 	r := newRig(t)
 	wantErr(t, r.extra("who", map[string]any{}), "unsupported_op")
 }
+
+// A body the cloud's connect block would refuse (body_max 16384) is refused
+// here first, before any call, for every array-bearing op.
+func TestOversizeRelayBodyIsRefusedBeforeAnyCall(t *testing.T) {
+	r := newRig(t)
+	// 200 lines, each with a 100-character name and 20 modifiers: far over 16 KiB.
+	long := strings.Repeat("x", 100)
+	mods := make([]any, 20)
+	for i := range mods {
+		mods[i] = map[string]any{"name": long, "unit_gross_price_amount": 1}
+	}
+	lines := make([]any, 200)
+	for i := range lines {
+		lines[i] = map[string]any{"name": long, "quantity": 1, "unit_gross_price_amount": 1, "line_total_amount": 1, "modifiers": mods}
+	}
+	before := len(r.b.log)
+	big := disp("start", map[string]any{"currency": "GBP", "total_amount": 1, "lines": lines})
+	wantErr(t, r.extra("display", big), "too_large")
+	if len(r.b.log) != before {
+		t.Fatalf("a call was made for an oversize basket: %v", r.b.log[before:])
+	}
+	// A normal basket still goes through.
+	wantOK(t, r.extra("display", disp("start", basketOf(5))))
+}
