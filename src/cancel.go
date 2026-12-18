@@ -15,6 +15,10 @@ import (
 
 const cancelKey = "cancelreq" // ONE bounded key: the event id the cashier asked to cancel
 
+// cancelNone replaces the marker when a new request supersedes a cancelled one
+// (no event id is "-").
+const cancelNone = "-"
+
 // Answers of the cancel hook (the "outcome" field). Core shows nothing from
 // them; they exist for the log and for a person reading the till's diagnostics.
 const (

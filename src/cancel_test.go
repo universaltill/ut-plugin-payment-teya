@@ -45,7 +45,8 @@ func TestCashierCancelWhileWaitingEndsCancelledNotDeclined(t *testing.T) {
 	}
 	// The running authorize call (same event) follows to the final status.
 	c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c1", Reader: termRef, Amount: 500, Currency: "GBP"}}
-	o := c.run()
+	a, _ := findAttempt(r.kv, "evt-c1")
+	o := c.follow(a.ID) // the authorize call that is already running follows its own request
 	if o.approved || o.reason != declineCancelled {
 		t.Fatalf("a cashier cancel is 'cancelled', not a timeout or decline, got %+v", o)
 	}
@@ -149,5 +150,42 @@ func TestCancelHookIsInTheManifest(t *testing.T) {
 	raw, err := os.ReadFile("../manifest.json")
 	if err != nil || !strings.Contains(string(raw), `"payment.teya.cancel"`) {
 		t.Fatalf("manifest must subscribe payment.teya.cancel: %v", err)
+	}
+}
+
+// The till re-sends the same event id when the cashier taps Pay again after a
+// Cancel. The old Cancel must not cancel the second try (found on the real
+// Teya sandbox, 2026-12-18).
+func TestCancelOfTheFirstTryDoesNotCancelTheRetryOfTheSameSale(t *testing.T) {
+	r := newRig(t)
+	r.f.tapAfter, r.f.cancelWins = 0, true
+	startOnMachine(t, r, "evt-c9", 500)
+	if got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c9"})); got != cancelRequested {
+		t.Fatalf("want %s, got %s", cancelRequested, got)
+	}
+	first := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c9", Reader: termRef, Amount: 500, Currency: "GBP"}}
+	a, _ := findAttempt(r.kv, "evt-c9")
+	if o := first.follow(a.ID); o.approved || o.reason != declineCancelled {
+		t.Fatalf("first try must end cancelled, got %+v", o)
+	}
+	// The cashier taps Pay again; this time the customer pays.
+	r.f.cancelWins = false
+	r.f.tapAfter = 1 * time.Second
+	cancels := 0
+	for _, l := range r.b.log {
+		if l == opPaymentCancel {
+			cancels++
+		}
+	}
+	retry := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c9", Reader: termRef, Amount: 500, Currency: "GBP"}}
+	o := retry.run()
+	after := 0
+	for _, l := range r.b.log {
+		if l == opPaymentCancel {
+			after++
+		}
+	}
+	if !o.approved || after != cancels {
+		t.Fatalf("the retry must be paid with no cancel sent, got %+v cancels %d -> %d", o, cancels, after)
 	}
 }

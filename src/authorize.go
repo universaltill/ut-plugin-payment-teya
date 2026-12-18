@@ -302,6 +302,11 @@ func (c *charger) run() outcome {
 			case s != nil && (s.Status == stFailed || s.Status == stCancelled):
 				seq++ // a finished request is never reused: a new key
 				id = ""
+				// The till re-sends the SAME event id for the cashier's second try. A
+				// Cancel pressed on the finished request must not cancel the new one
+				// (found on the real sandbox, 2026-12-18: every retry after a Cancel was
+				// cancelled at once).
+				_ = c.kv.put(cancelKey, []byte(cancelNone)) // never an empty value: the host may refuse it
 			case s == nil:
 				_ = code
 				return refused(declineUnknown) // no answer is never a decline
