@@ -100,7 +100,7 @@ func answer(fields map[string]any, code int) {
 	os.Exit(code)
 }
 
-func approve(amount int64, currency, ref, auth string, tip int64) {
+func approve(amount int64, currency, ref, auth string, tip int64, receipt string) {
 	f := map[string]any{"provider": "teya", "amount": amount, "currency": currency,
 		"outcome": "approved", "transaction_ref": ref}
 	if auth != "" {
@@ -108,6 +108,9 @@ func approve(amount int64, currency, ref, auth string, tip int64) {
 	}
 	if tip > 0 {
 		f["tip_amount"] = tip
+	}
+	if receipt != "" {
+		f["receipt_text"] = receipt // the card slip text; [U] core must read it (request R2)
 	}
 	logf("teya: APPROVED %d %s (%s)", amount, currency, maskRef(ref))
 	answer(f, 0)
@@ -128,9 +131,22 @@ func main() {
 	if strings.HasPrefix(ev.Type, "ui.") { // the pairing card (slot payments.providers)
 		uiMain(raw)
 	}
+	for _, kind := range []string{"display", "print", "config", "store", "tab"} {
+		if strings.HasSuffix(ev.Type, "."+kind) { // [U] hooks core does not call yet (requests R3-R8)
+			var in struct {
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.Unmarshal(raw, &in)
+			_, _ = os.Stdout.Write(append(extraAnswer(b, kind, in.Payload), '\n'))
+			os.Exit(0)
+		}
+	}
 	switch {
 	case strings.HasSuffix(ev.Type, ".requested"):
 		os.Exit(0) // post-sale notice: core already holds transaction_ref
+	case strings.HasSuffix(ev.Type, ".cancel"):
+		_, _ = os.Stdout.Write(append(cancelAnswer(b, hostStorage{}, p), '\n'))
+		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".readers"):
 		_, _ = os.Stdout.Write(append(readersAnswer(b, p), '\n'))
 		os.Exit(0)
@@ -139,12 +155,21 @@ func main() {
 		if reason != "" {
 			decline(p.Amount, p.Currency, reason)
 		}
-		approve(p.Amount, p.Currency, ref, "", 0)
+		approve(p.Amount, p.Currency, ref, "", 0, "")
 	case strings.HasSuffix(ev.Type, ".authorize"):
 		c := &charger{b: b, clk: realClock{}, kv: hostStorage{}, start: start,
-			req: request{Event: ev.ID, Reader: p.ReaderID, Amount: p.Amount, Currency: p.Currency}}
+			req: request{Event: ev.ID, Reader: p.ReaderID, Amount: p.Amount, Currency: p.Currency, Tip: p.TipAmount}}
 		if out := c.run(); out.approved {
-			approve(p.Amount, p.Currency, out.ref, out.auth, out.tip)
+			approve(p.Amount, p.Currency, out.ref, out.auth, out.tip, out.receipt)
+		} else {
+			decline(p.Amount, p.Currency, out.reason)
+		}
+	case strings.HasSuffix(ev.Type, ".refund_card"):
+		// An unreferenced refund: the customer taps the card on the machine.
+		c := &charger{b: b, clk: realClock{}, kv: hostStorage{}, start: start,
+			req: request{Kind: kindRefundCard, Event: ev.ID, Reader: p.ReaderID, Amount: p.Amount, Currency: p.Currency}}
+		if out := c.run(); out.approved {
+			approve(p.Amount, p.Currency, out.ref, "", 0, "")
 		} else {
 			decline(p.Amount, p.Currency, out.reason)
 		}

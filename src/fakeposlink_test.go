@@ -63,7 +63,8 @@ func (k *memKV) put(key string, v []byte) error {
 
 type fakeRequest struct {
 	ID, Terminal, Ref, Status, Reason string
-	Amount, Tip                       int64
+	Amount, Tip, ReqTip               int64
+	Type                              string
 	Created                           time.Time
 	Key                               string
 }
@@ -97,6 +98,10 @@ type fakePOSLink struct {
 	pairByKey   map[string]*fakePairing
 	pairTapped  bool // the owner typed the code on the machine
 	pairExpired bool
+	extras      *fakeExtras
+	// cannotCancelHTTP: the HTTP status of a cancel on an ended request (the spec
+	// lists the CANNOT_CANCEL_* body among the 200 examples; 409 is also possible).
+	cannotCancelHTTP int
 }
 
 type fakePairing struct{ ID, Code, Key string }
@@ -104,7 +109,7 @@ type fakePairing struct{ ID, Code, Key string }
 func newFake(t *testing.T, clk *fakeClock) *fakePOSLink {
 	f := &fakePOSLink{clk: clk, reqs: map[string]*fakeRequest{}, byKey: map[string]*fakeRequest{},
 		terminals: map[string]string{termUUID: "Counter"}, refunds: map[string]string{}, refundN: map[string]int{},
-		tapAfter: 3 * time.Second, outcome: "SUCCESSFUL", refundCode: 201, refundStatus: "SUCCESS"}
+		tapAfter: 3 * time.Second, outcome: "SUCCESSFUL", cannotCancelHTTP: 200, refundCode: 201, refundStatus: "SUCCESS"}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -117,6 +122,9 @@ func (f *fakePOSLink) view(r *fakeRequest) *fakeRequest {
 	}
 	if (r.Status == "NEW" || r.Status == "IN_PROGRESS" || r.Status == "CANCELLING") && f.tapAfter > 0 && f.clk.now().Sub(r.Created) >= f.tapAfter {
 		r.Status, r.Reason, r.Tip = f.outcome, f.reason, f.tip
+		if r.Tip == 0 {
+			r.Tip = r.ReqTip
+		}
 		if f.outcome != "SUCCESSFUL" {
 			r.Tip = 0
 		}
@@ -143,6 +151,9 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	if f.status401 {
 		http.Error(w, `{"code":"UNAUTHORIZED"}`, 401)
+		return
+	}
+	if f.handleExtra(w, r, body) {
 		return
 	}
 	js := func(code int, v any) {
@@ -204,10 +215,11 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			Amount     struct {
 				Amount   int64  `json:"amount"`
 				Currency string `json:"currency"`
+				Tip      int64  `json:"tip"`
 			} `json:"requested_amount"`
 		}
 		_ = json.Unmarshal(body, &in)
-		if in.StoreID != storeTest || in.Type != "SALE" || in.Ref == "" || len(in.Ref) > 100 || in.Amount.Amount < 1 || len(in.Amount.Currency) != 3 {
+		if in.StoreID != storeTest || (in.Type != "SALE" && in.Type != "REFUND") || in.Amount.Tip < 0 || in.Ref == "" || len(in.Ref) > 100 || in.Amount.Amount < 1 || len(in.Amount.Currency) != 3 {
 			js(400, map[string]any{"code": "BAD_REQUEST"})
 			return
 		}
@@ -221,10 +233,10 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.seq++
 		nr := &fakeRequest{ID: fmt.Sprintf("pr_%d", f.seq), Terminal: in.TerminalID, Ref: in.Ref, Status: "NEW",
-			Amount: in.Amount.Amount, Created: f.clk.now(), Key: key}
+			Amount: in.Amount.Amount, ReqTip: in.Amount.Tip, Type: in.Type, Created: f.clk.now(), Key: key}
 		f.reqs[nr.ID], f.byKey[key] = nr, nr
-		js(201, map[string]any{"payment_request_id": nr.ID, "status": nr.Status, "transaction_type": "SALE",
-			"requested_amount": map[string]any{"amount": nr.Amount, "currency": in.Amount.Currency, "tip": 0}})
+		js(201, map[string]any{"payment_request_id": nr.ID, "status": nr.Status, "transaction_type": in.Type,
+			"requested_amount": map[string]any{"amount": nr.Amount, "currency": in.Amount.Currency, "tip": nr.ReqTip}})
 	case r.Method == "GET" && strings.HasPrefix(p, "/poslink/v3/payment-requests/"):
 		rq := f.reqs[strings.TrimPrefix(p, "/poslink/v3/payment-requests/")]
 		if rq == nil {
@@ -232,7 +244,7 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.view(rq)
-		out := map[string]any{"payment_request_id": rq.ID, "status": rq.Status, "transaction_type": "SALE",
+		out := map[string]any{"payment_request_id": rq.ID, "status": rq.Status, "transaction_type": rq.Type,
 			"requested_amount": map[string]any{"amount": rq.Amount, "currency": "GBP", "tip": rq.Tip}}
 		if rq.Reason != "" {
 			out["status_reason"] = rq.Reason
@@ -269,6 +281,9 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if st := f.view(rq).Status; st == "NEW" || st == "IN_PROGRESS" {
 			rq.Status = "CANCELLING"
+		} else if st == "SUCCESSFUL" || st == "FAILED" || st == "CANCELLED" { // already ended (spec: CANNOT_CANCEL_*)
+			js(f.cannotCancelHTTP, map[string]any{"code": "CANNOT_CANCEL_" + st + "_PAYMENT_REQUEST", "description": "already ended"})
+			return
 		}
 		js(200, map[string]any{"payment_request_id": rq.ID, "status": rq.Status})
 	case r.Method == "GET" && p == "/poslink/v2/stores/"+storeTest+"/terminals":
@@ -331,6 +346,7 @@ type relayOpSpec struct {
 	Currency     string   `json:"currency"`
 	AccountField string   `json:"account_field"`
 	AccountQuery string   `json:"account_query"`
+	Roles        []string `json:"roles"`
 }
 
 func manifestRelay(t *testing.T) map[string]relayOpSpec {
@@ -389,8 +405,9 @@ func (b *fakeBroker) http(method, path string, hdr map[string]string, body any) 
 }
 
 var (
-	relayValRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	paramRe    = regexp.MustCompile(`\{param:([a-z_]+)\}`)
+	relayValRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	fakeCursorRe = regexp.MustCompile(`^[A-Za-z0-9_=-]{1,200}$`)
+	paramRe      = regexp.MustCompile(`\{param:([a-z_]+)\}`)
 )
 
 func (b *fakeBroker) refuse(code string) ([]byte, int32) {
@@ -452,7 +469,7 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 	path = strings.ReplaceAll(path, "{account}", storeTest)
 	q := url.Values{}
 	for k, v := range env.Query {
-		if !contains(spec.Query, k) || !relayValRe.MatchString(v) {
+		if !contains(spec.Query, k) || !(relayValRe.MatchString(v) || ((k == "after" || k == "before") && fakeCursorRe.MatchString(v))) {
 			return b.refuse("invalid_request")
 		}
 		q.Set(k, v)

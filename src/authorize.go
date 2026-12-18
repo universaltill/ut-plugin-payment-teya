@@ -68,6 +68,7 @@ type outcome struct {
 	auth     string
 	tip      int64
 	reason   string
+	receipt  string // the card slip text, when Teya gave one (best effort, never part of the verdict)
 }
 
 func refused(reason string) outcome { return outcome{reason: reason} }
@@ -160,7 +161,13 @@ type request struct {
 	Reader   string
 	Amount   int64
 	Currency string
+	Kind     string // "" = a sale; kindRefundCard = an unreferenced refund on the machine
+	Tip      int64  // minor units INSIDE Amount (Amount includes the tip), sent as requested_amount.tip
 }
+
+// kindRefundCard: the customer taps the card to be refunded (Teya REFUND
+// payment request), no original sale referenced.
+const kindRefundCard = "refund_card"
 
 type charger struct {
 	b     brokerAPI
@@ -210,18 +217,61 @@ func (c *charger) paid(s *payStatus) outcome {
 	if len(ref) > maxRefLen {
 		ref = ref[:maxRefLen]
 	}
-	if s.AmountMinor != 0 && s.AmountMinor-s.TipMinor < c.req.Amount {
+	// Teya's amount is inclusive of the tip (poslink-openapi.yaml, amount): a
+	// capture below the sale is never approved as the full amount.
+	if s.AmountMinor != 0 && s.AmountMinor < c.req.Amount {
 		// Teya captured less than the sale: never approve the full amount, never
 		// decline money that moved. Pending: a manager settles it.
 		logf("teya: amount_mismatch for %s", maskRef(ref))
 		return refused(declineUnknown)
 	}
-	return outcome{approved: true, ref: ref, auth: s.AuthCode, tip: s.TipMinor}
+	// The tip the till already sent is inside the requested amount: core adds a
+	// reported tip ON TOP of the amount, so only a tip the customer added on the
+	// machine beyond ours is reported (never the whole tip twice).
+	extra := s.TipMinor - c.req.Tip
+	if extra < 0 {
+		extra = 0
+	}
+	o := outcome{approved: true, ref: ref, auth: s.AuthCode, tip: extra}
+	if c.req.Kind == "" && s.ID != "" && c.canCall() {
+		// [U] the slip text of a REFUND request is not documented: sales only.
+		o.receipt = c.slip(s.ID)
+	}
+	return o
+}
+
+// slip reads the card slip text of a finished sale. Any failure is "no slip":
+// the money moved, the verdict never depends on this.
+func (c *charger) slip(id string) string {
+	raw, ok := call(c.b, opReceiptText, map[string]any{"params": map[string]any{"id": id}})
+	if !ok || errCode(raw) != "" {
+		return ""
+	}
+	var r struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(raw, &r)
+	return r.Text
+}
+
+// cleanSlip bounds the text to Teya's documented 4096 characters and drops
+// control characters (an escape sequence must never reach a printer or a page).
+func cleanSlip(s string) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f) {
+			if sb.Len()+len(string(r)) > 4096 {
+				break
+			}
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
 }
 
 func (c *charger) run() outcome {
 	r := c.req
-	if r.Amount <= 0 {
+	if r.Amount <= 0 || r.Tip < 0 || r.Tip > r.Amount || (r.Kind == kindRefundCard && r.Tip != 0) {
 		return refused(declineInvalidAmt)
 	}
 	if strings.TrimSpace(r.Currency) == "" {
@@ -283,11 +333,18 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		"amount_minor":       r.Amount,
 		"currency":           strings.ToUpper(r.Currency),
 		"merchant_reference": idemKey("ref", r.Event, strconv.Itoa(seq)),
+		"tip_minor":          r.Tip,
+	}
+	op := opPaymentStart
+	if r.Kind == kindRefundCard { // its own keys: never the replay of a sale
+		op = opRefundCard
+		body["idempotency_key"] = idemKey(r.Event, strconv.Itoa(seq), kindRefundCard)
+		body["merchant_reference"] = idemKey("ref", r.Event, strconv.Itoa(seq), kindRefundCard)
 	}
 	if !c.canCall() {
 		return refused(declineUnknown), false // no time for a whole call: never start one
 	}
-	raw, ok := call(c.b, opPaymentStart, body)
+	raw, ok := call(c.b, op, body)
 	if !ok || isLostReply(raw) {
 		// The reply was lost: Teya may hold the request. Repeat the SAME start
 		// once: the Idempotency-Key makes Teya replay the request it already
@@ -296,7 +353,7 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		if !c.canCall() {
 			return refused(declineUnknown), false // the repeat must fit before the gate kill
 		}
-		raw, ok = call(c.b, opPaymentStart, body)
+		raw, ok = call(c.b, op, body)
 		if !ok || isLostReply(raw) {
 			return refused(declineUnknown), false
 		}
@@ -315,6 +372,8 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 }
 
 func (c *charger) follow(id string) outcome {
+	cancelSent := false // we have asked Teya to cancel (cashier or timeout)
+	byCashier := false
 	for c.elapsed() < pollBudget {
 		if s, code := c.status(id); s != nil {
 			switch s.Status {
@@ -328,12 +387,20 @@ func (c *charger) follow(id string) outcome {
 		} else if code != "" {
 			logf("teya: status poll error %s", code) // transient: keep polling
 		}
+		if !cancelSent && cancelAsked(c.kv, c.req.Event) && c.canCall() {
+			// The cashier pressed Cancel before the request had an id (or the
+			// cancel hook could not reach it): send it now. The answer is read
+			// from the status, never guessed.
+			_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
+			cancelSent, byCashier = true, true
+		}
 		c.clk.sleep(pollInterval)
 	}
 	// Out of time: ask for a cancel (only a request), then read what happened.
-	if c.canCall() {
+	if !cancelSent && c.canCall() {
 		_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
 	}
+	byCashier = byCashier || cancelAsked(c.kv, c.req.Event)
 	for {
 		if !c.canCall() {
 			return refused(declineUnknown) // pending: a read could outlive the gate
@@ -345,6 +412,9 @@ func (c *charger) follow(id string) outcome {
 			case stFailed:
 				return refused(declineReason(s.Reason))
 			case stCancelled:
+				if byCashier {
+					return refused(declineCancelled)
+				}
 				return refused(declineTimeout)
 			}
 		}

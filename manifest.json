@@ -1,7 +1,7 @@
 {
   "id": "com.universaltill.payment-teya",
   "name": "Teya Card Terminal",
-  "version": "0.3.0",
+  "version": "0.4.0-dev",
   "description": "Take card payments on your Teya card machine. The till sends the amount to your paired Teya machine through the Universal Till cloud (Teya POSLink); the customer taps or inserts the card on the machine. No card data and no Teya key reach the till. A payment that cannot be confirmed is shown as unknown and never declined by guess; a refund goes back to the original payment. Teya Go and Lite have no printer: the receipt prints from the till. Pair the machine from the till (Settings, Payments, Card readers): the till shows a six-digit code and a manager PIN starts and ends the pairing; type the code on the machine under Menu, POS integrations.",
   "author": "Universal Till",
   "website": "https://universaltill.com",
@@ -58,6 +58,10 @@
     {
       "event": "payment.teya.requested",
       "action": "teya.settled"
+    },
+    {
+      "event": "payment.teya.cancel",
+      "action": "teya.cancel"
     },
     {
       "event": "payment.teya.refund",
@@ -243,6 +247,157 @@
         ],
         "binding": "refund",
         "amount": "/amount"
+      },
+      "refund_card": {
+        "method": "POST",
+        "path": "/poslink/v3/payment-requests",
+        "body_max": 4096,
+        "idempotency_header": "Idempotency-Key",
+        "account_field": "store_id",
+        "binding": "refund",
+        "amount": "/requested_amount/amount",
+        "roles": [
+          "main"
+        ]
+      },
+      "display_start": {
+        "method": "POST",
+        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
+        "body_max": 65536,
+        "idempotency_header": "Idempotency-Key",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "display_update": {
+        "method": "PUT",
+        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
+        "body_max": 65536,
+        "idempotency_header": "Idempotency-Key",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "display_get": {
+        "method": "GET",
+        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "display_clear": {
+        "method": "DELETE",
+        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "receipt_print": {
+        "method": "POST",
+        "path": "/poslink/v1/receipt-requests",
+        "body_max": 65536,
+        "account_field": "store_id",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "receipt_status": {
+        "method": "GET",
+        "path": "/poslink/v1/receipt-requests/{param:id}/status",
+        "transport": "sse",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "config_set": {
+        "method": "PUT",
+        "path": "/poslink/v1/stores/{account}/configs/{param:key}",
+        "body_max": 256,
+        "roles": [
+          "main"
+        ]
+      },
+      "store_get": {
+        "method": "GET",
+        "path": "/poslink/v1/stores/{account}",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "tab_create": {
+        "method": "POST",
+        "path": "/poslink/v1/tabs",
+        "body_max": 1024,
+        "idempotency_header": "Idempotency-Key",
+        "account_field": "store_id",
+        "roles": [
+          "main"
+        ]
+      },
+      "tab_list": {
+        "method": "GET",
+        "path": "/poslink/v1/tabs",
+        "query": [
+          "status",
+          "merchant_reference",
+          "after",
+          "before",
+          "limit"
+        ],
+        "account_query": "store_id",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "tab_get": {
+        "method": "GET",
+        "path": "/poslink/v1/tabs/{param:id}",
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "tab_update": {
+        "method": "PATCH",
+        "path": "/poslink/v1/tabs/{param:id}",
+        "body_max": 16384,
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "tab_close": {
+        "method": "DELETE",
+        "path": "/poslink/v1/tabs/{param:id}",
+        "roles": [
+          "main"
+        ]
+      },
+      "tab_bill": {
+        "method": "POST",
+        "path": "/poslink/v1/tabs/{param:id}/bill",
+        "body_max": 65536,
+        "roles": [
+          "main",
+          "additional"
+        ]
+      },
+      "tab_error": {
+        "method": "POST",
+        "path": "/poslink/v1/tabs/{param:id}/errors",
+        "body_max": 1024,
+        "roles": [
+          "main",
+          "additional"
+        ]
       }
     }
   }

@@ -44,6 +44,26 @@ const (
 	opPaymentCancel = "payment_cancel"
 	opPaymentList   = "payment_list"
 	opRefund        = "refund"
+
+	// Beyond the sale (matrix card #8547). Each is a relay op in manifest.json
+	// connect.relay; extras.go builds their requests.
+	opRefundCard    = "refund_card" // an unreferenced refund: the card is tapped on the machine
+	opReceiptText   = "receipt_text"
+	opDisplayStart  = "display_start"
+	opDisplayUpdate = "display_update"
+	opDisplayGet    = "display_get"
+	opDisplayClear  = "display_clear"
+	opReceiptPrint  = "receipt_print"
+	opReceiptStatus = "receipt_status"
+	opConfigSet     = "config_set"
+	opStoreGet      = "store_get"
+	opTabCreate     = "tab_create"
+	opTabList       = "tab_list"
+	opTabGet        = "tab_get"
+	opTabUpdate     = "tab_update"
+	opTabClose      = "tab_close"
+	opTabBill       = "tab_bill"
+	opTabError      = "tab_error"
 )
 
 // eposInstanceID names this till software to Teya (documented field, max 100).
@@ -138,17 +158,24 @@ func num(m map[string]any, k string) int64  { f, _ := m[k].(float64); return int
 // before any call.
 func toRelay(op string, m map[string]any) (relayEnv, string) {
 	switch op {
-	case opPaymentStart:
+	case opPaymentStart, opRefundCard:
 		term, ok := teyaTerminal(str(m, "terminal_id"))
 		if !ok {
 			return relayEnv{}, "invalid_reader"
 		}
+		tip, kind := num(m, "tip_minor"), "SALE"
+		if op == opRefundCard {
+			tip, kind = 0, "REFUND" // an unreferenced refund has no tip
+		}
+		if tip < 0 {
+			return relayEnv{}, "invalid_amount"
+		}
 		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: map[string]any{
 			"terminal_id": term,
 			"requested_amount": map[string]any{
-				"amount": num(m, "amount_minor"), "currency": strings.ToUpper(str(m, "currency")), "tip": 0,
+				"amount": num(m, "amount_minor"), "currency": strings.ToUpper(str(m, "currency")), "tip": tip,
 			},
-			"transaction_type":   "SALE",
+			"transaction_type":   kind,
 			"merchant_reference": str(m, "merchant_reference"),
 			"epos_instance_id":   eposInstanceID,
 		}}, ""
@@ -183,8 +210,30 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 			body["currency"] = strings.ToUpper(c)
 		}
 		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: body}, ""
+	case opReceiptText, opDisplayStart, opDisplayUpdate, opDisplayGet, opDisplayClear, opReceiptPrint, opReceiptStatus,
+		opConfigSet, opStoreGet, opTabCreate, opTabList, opTabGet, opTabUpdate, opTabClose, opTabBill, opTabError:
+		return passthrough(m), "" // extras.go validated and built the request
 	}
 	return relayEnv{}, "op_not_allowed"
+}
+
+// passthrough reads the relay envelope extras.go built.
+func passthrough(m map[string]any) relayEnv {
+	env := relayEnv{IdempotencyKey: str(m, "idempotency_key")}
+	if p, ok := m["params"].(map[string]any); ok {
+		env.Params = map[string]string{}
+		for k, v := range p {
+			env.Params[k], _ = v.(string)
+		}
+	}
+	if q, ok := m["query"].(map[string]any); ok {
+		env.Query = map[string]string{}
+		for k, v := range q {
+			env.Query[k], _ = v.(string)
+		}
+	}
+	env.Body, _ = m["body"].(map[string]any)
+	return env
 }
 
 // teyaFail maps a non-2xx POSLink answer: refused (nothing done) or lost.
@@ -194,13 +243,23 @@ func teyaFail(op string, status int, body json.RawMessage) []byte {
 	}
 	_ = json.Unmarshal(body, &e)
 	switch {
+	case op == opPaymentCancel && cannotCancel(body):
+		return errBody("already_final")
 	case status == 401 || status == 403 && op != opRefund:
 		return errBody("unauthorized")
 	case status == 403:
 		return errBody("refund_denied")
-	case status == 409 && op == opPaymentStart:
+	case status == 409 && (op == opPaymentStart || op == opRefundCard):
 		return errBody("terminal_busy")
-	case status == 404 && op == opPaymentStart:
+	case status == 409 && e.Code == "REQUEST_IN_PROGRESS":
+		return errBody("in_progress") // the same key is still being processed: repeat it
+	case status == 409 && e.Code == "BASKET_REFERENCE_MISMATCH":
+		return errBody("basket_replaced") // another sale's basket is held: do not post this one again
+	case status == 409:
+		return errBody("conflict")
+	case status == 404 && e.Code == "DISPLAY_NOT_FOUND":
+		return errBody("basket_not_found")
+	case status == 404 && (op == opPaymentStart || op == opRefundCard):
 		return errBody("terminal_offline") // no such machine: nothing created
 	case status == 404 && op == opRefund:
 		return errBody("not_refundable") // TRANSACTION_NOT_FOUND: nothing refunded
@@ -221,8 +280,16 @@ func teyaFail(op string, status int, body json.RawMessage) []byte {
 
 // fromRelay maps POSLink's answer to the semantic answer the flow reads.
 func fromRelay(op string, status int, body json.RawMessage) []byte {
+	if op == opPaymentCancel && cannotCancel(body) {
+		// The spec lists CANNOT_CANCEL_* among the 200 examples; some answers
+		// may come as 4xx. Either way the request already ended: read its status.
+		return errBody("already_final")
+	}
 	if status < 200 || status > 299 {
 		return teyaFail(op, status, body)
+	}
+	if op == opDisplayClear { // always 204, with or without a basket held
+		return []byte(`{"cleared":true}`)
 	}
 	var m map[string]any
 	if json.Unmarshal(body, &m) != nil || m == nil {
@@ -230,7 +297,36 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 	}
 	out := map[string]any{}
 	switch op {
-	case opPaymentStart:
+	case opReceiptText:
+		out["text"] = cleanSlip(str(m, "receipt_text"))
+	case opDisplayStart, opDisplayUpdate, opDisplayGet:
+		out["basket_reference"], out["revision"] = truncate(str(m, "basket_reference"), 100), num(m, "revision")
+	case opReceiptPrint, opReceiptStatus:
+		out["receipt_id"], out["status"] = truncate(str(m, "receipt_id"), 64), truncate(str(m, "status"), 24)
+		out["status_reason"] = truncate(str(m, "status_reason"), 24)
+	case opConfigSet:
+		out["key"], out["value"] = truncate(str(m, "key"), 32), truncate(str(m, "value"), 8)
+	case opStoreGet:
+		out["name"] = storeName(m)
+	case opTabCreate, opTabGet, opTabUpdate:
+		out = tabOut(m)
+	case opTabList:
+		tabs := []map[string]any{}
+		list, _ := m["tabs"].([]any)
+		for _, it := range list {
+			if t, _ := it.(map[string]any); t != nil && len(tabs) < 300 {
+				tabs = append(tabs, tabOut(t))
+			}
+		}
+		out["tabs"], out["next"] = tabs, ""
+		if pg, ok := m["paging"].(map[string]any); ok {
+			if cu, ok := pg["cursors"].(map[string]any); ok {
+				out["next"] = truncate(str(cu, "after"), 200)
+			}
+		}
+	case opTabClose, opTabBill, opTabError:
+		out["tab_id"], out["status"] = truncate(str(m, "tab_id"), 64), truncate(str(m, "status"), 16)
+	case opPaymentStart, opRefundCard:
 		out["id"], out["status"] = str(m, "payment_request_id"), str(m, "status")
 	case opPaymentStatus:
 		out["id"], out["status"] = str(m, "payment_request_id"), str(m, "status")
@@ -238,9 +334,8 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 		out["transaction_ref"] = str(m, "gateway_payment_id") // the refund reference
 		if ra, ok := m["requested_amount"].(map[string]any); ok {
 			tip := num(ra, "tip")
-			// [U] whether amount includes the tip; with no tip (the till never
-			// asks for one yet, #7108) both readings agree.
-			out["amount_minor"], out["tip_minor"] = num(ra, "amount")+tip, tip
+			// Teya's amount is inclusive of the tip (poslink-openapi.yaml).
+			out["amount_minor"], out["tip_minor"] = num(ra, "amount"), tip
 		}
 		if md, ok := m["metadata"].(map[string]any); ok {
 			if pd, ok := md["payment_method_details"].(map[string]any); ok {
@@ -344,4 +439,13 @@ func idemKey(parts ...string) string {
 // shortRef is a refund's merchant_reference (Teya: at most 30 characters).
 func shortRef(parts ...string) string {
 	return "ur-" + idemKey(parts...)[3:27]
+}
+
+// cannotCancel: Teya's CANNOT_CANCEL_{SUCCESSFUL,FAILED,CANCELLED}_PAYMENT_REQUEST
+// answer, the request had already ended.
+func cannotCancel(body json.RawMessage) bool {
+	var e struct {
+		Code string `json:"code"`
+	}
+	return json.Unmarshal(body, &e) == nil && strings.HasPrefix(e.Code, "CANNOT_CANCEL_")
 }
