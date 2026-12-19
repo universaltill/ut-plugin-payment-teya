@@ -76,6 +76,7 @@ type eventPayload struct {
 	ReaderKind         string        `json:"reader_kind"` // display only
 	Op                 string        `json:"op"`          // payment.teya.readers: "list" | "state"
 	Readers            []string      `json:"readers"`     // payment.teya.readers: refs to check
+	TipAmount          int64         `json:"tip"`         // core's tip on the terminal, minor units (absent = 0)
 	OriginalPayments   []origPayment `json:"original_payments"`
 	EventID            string        `json:"-"` // set from the event envelope
 }
