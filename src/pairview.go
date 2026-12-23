@@ -69,6 +69,8 @@ type pairCtx struct {
 	host connectHost
 	kv   kvStore
 	now  func() time.Time
+	// inSlot: this ask draws the card in core's slot, not the plugin's own page.
+	inSlot bool
 }
 
 type uiEvent struct {
@@ -76,14 +78,20 @@ type uiEvent struct {
 	View     string
 	Action   string
 	Approved bool // core's manager-PIN approval rode on this action
+	// InSlot: core asks for the card on Settings > Payments > Card readers
+	// (it adds params.slot); false on the plugin's own page (the menu tile).
+	InSlot bool
 }
 
 func parseUIEvent(raw []byte) uiEvent {
 	var e struct {
 		Type    string `json:"type"`
 		Payload struct {
-			View     string `json:"view"`
-			Action   string `json:"action"`
+			View   string `json:"view"`
+			Action string `json:"action"`
+			Params struct {
+				Slot string `json:"slot"`
+			} `json:"params"`
 			Approved *struct {
 				By string `json:"by"`
 			} `json:"approved"`
@@ -91,7 +99,7 @@ func parseUIEvent(raw []byte) uiEvent {
 	}
 	_ = json.Unmarshal(raw, &e)
 	return uiEvent{Type: e.Type, View: e.Payload.View, Action: e.Payload.Action,
-		Approved: e.Payload.Approved != nil && e.Payload.Approved.By != ""}
+		Approved: e.Payload.Approved != nil && e.Payload.Approved.By != "", InSlot: e.Payload.Params.Slot != ""}
 }
 
 // pairState is the one stored record: flow id, the code while it is valid
@@ -265,6 +273,7 @@ func (c *pairCtx) answer(ev uiEvent) []byte {
 	if ev.View != pairView {
 		return docJSON(nil, 0)
 	}
+	c.inSlot = ev.InSlot
 	st := c.load()
 	if ev.Type == "ui.action.ask" {
 		st = c.action(st, ev)
@@ -357,9 +366,20 @@ func (c *pairCtx) start(st pairState) pairState {
 func (c *pairCtx) renderIdle(st pairState) []byte {
 	a, code := c.call("status", map[string]any{})
 	if code == "refused" {
-		return docJSON(nil, 0) // additional till, kiosk or reader app: no card
+		// The till has not allowed this plugin to connect (net:payment_broker
+		// is granted by a manager; core asks this view only on a till that may
+		// hold the connection). On Card readers core draws its own "Allow" card
+		// above, so nothing here; on the plugin's own page never an empty page.
+		if c.inSlot {
+			return docJSON(nil, 0)
+		}
+		return docJSON([]component{{"type": "notice", "level": "warn", "text": tKey("not_allowed")}}, 0)
 	}
 	notice := c.noticeComp(st)
+	if code == codeSlow {
+		// The look did not finish in time: nothing is wrong yet. Say so, look again.
+		return docJSON([]component{{"type": "notice", "level": "info", "text": tKey("checking")}}, offlineRefresh)
+	}
 	if code != "" {
 		if len(notice) == 0 {
 			notice = []component{{"type": "notice", "level": "error", "text": tKey("notice." + noticeFor(code))}}
@@ -443,7 +463,10 @@ func (c *pairCtx) renderFlow(st pairState) []byte {
 		if now >= st.ExpiresAt {
 			return c.renderIdle(c.endFlow(st, "expired", true))
 		}
-		return c.flowDoc(st, true) // offline or slow: keep the code, keep polling
+		if code == codeSlow {
+			return c.flowDoc(st, flowWaiting) // the cloud is slow: keep the code, say waiting
+		}
+		return c.flowDoc(st, flowOffline) // offline: keep the code, keep polling
 	}
 	switch a.State {
 	case "connected":
@@ -458,7 +481,7 @@ func (c *pairCtx) renderFlow(st pairState) []byte {
 		if now >= st.ExpiresAt {
 			return c.renderIdle(c.endFlow(st, "expired", true))
 		}
-		return c.flowDoc(st, false)
+		return c.flowDoc(st, flowOK)
 	}
 	return c.renderIdle(c.endFlow(st, "failed", false)) // failed, not_connected, mode_mismatch, none, unknown
 }
@@ -479,15 +502,29 @@ func itoa(n int64) string {
 	return string(b)
 }
 
-func (c *pairCtx) flowDoc(st pairState, offline bool) []byte {
+// codeSlow is core's answer when the status look did not finish inside the
+// screen's own deadline (payment_connect answers {"error":{"code":"timeout"}}
+// before it): not a failure, the next look may well succeed.
+const codeSlow = "timeout"
+
+const (
+	flowOK      = iota
+	flowOffline // the till cannot reach the cloud
+	flowWaiting // the look was slow
+)
+
+func (c *pairCtx) flowDoc(st pairState, how int) []byte {
 	comps := []component{{"type": "text", "text": tKey("pairing")}} // the status line first (L1)
 	comps = append(comps, c.noticeComp(st)...)
 	comps = append(comps,
 		tiles("code", st.Code),
 		component{"type": "text", "text": tKey(minutesKey(st.ExpiresAt - c.now().Unix()))},
 		component{"type": "text", "text": tKey("instructions")})
-	if offline {
+	switch how {
+	case flowOffline:
 		comps = append(comps, component{"type": "text", "text": tKey("offline_retry")})
+	case flowWaiting:
+		comps = append(comps, component{"type": "text", "text": tKey("waiting")})
 	}
 	comps = append(comps, btn("cancel", "cancel", "secondary"))
 	return docJSON(comps, pairRefreshS)
