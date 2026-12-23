@@ -512,17 +512,71 @@ func TestStartErrorsBecomeNotices(t *testing.T) {
 	}
 }
 
-func TestRefusedHostHidesTheCardOnViewAndSaysRoleOnAction(t *testing.T) {
+// slotView asks the view as the Card readers page does (core adds "slot").
+func (r *pairRig) slotView() viewDoc {
+	r.t.Helper()
+	return r.ask(`{"type":"ui.view.ask","payload":{"view":"` + pairView + `","params":{"slot":"payments.providers"}}}`)
+}
+
+// A refused connect call means the till has not allowed the plugin to connect
+// yet (core asks this view only on a till that may hold the connection). In
+// the Card readers slot core draws its own "Allow" card, so the plugin draws
+// nothing there; on its OWN page (the menu tile) it must never be an empty
+// page: one short line says what is missing and where to allow it.
+func TestRefusedHostSaysWhatIsMissingOnItsOwnPageAndDrawsNothingInTheSlot(t *testing.T) {
 	r := newPairRig(t)
 	r.s.rc["status"] = -2
+	if d := r.slotView(); len(d.Components) != 0 {
+		t.Fatalf("in the slot core's Allow card stands in, the plugin draws no card: %s", d.Raw)
+	}
 	d := r.view()
-	if len(d.Components) != 0 {
-		t.Fatalf("an additional till/kiosk/reader app draws no card: %s", d.Raw)
+	if len(d.Components) != 1 || d.Components[0]["type"] != "notice" || d.Components[0]["level"] != "warn" || !d.has("pairing.not_allowed") {
+		t.Fatalf("the plugin's own page must say what is missing: %s", d.Raw)
+	}
+	if d.button("start") != nil {
+		t.Fatalf("no Pair button that would be refused: %s", d.Raw)
+	}
+	if txt := enLocale["payment_teya.pairing.not_allowed"]; !strings.Contains(txt, "Card readers") || !strings.Contains(txt, "Allow") {
+		t.Errorf("the line must say where to allow it: %q", txt)
 	}
 	r = newPairRig(t)
 	r.s.rc["start"], r.s.rc["status"] = -2, -2
-	if d := r.act("start", true); !d.has("notice.role") && len(d.Components) != 0 {
+	if d := r.act("start", true); !d.has("notice.role") && !d.has("pairing.not_allowed") {
 		t.Fatalf("%s", d.Raw)
+	}
+}
+
+// The cloud can be slower than the screen's own deadline while the code is
+// open (live till, 2026-12-22: the view timed out every few seconds). Core then
+// answers the status look with "timeout" before that deadline. The card must
+// keep the code and say it is waiting: never an error, never an empty card.
+func TestSlowStatusWhilePairingKeepsTheCodeAndSaysWaiting(t *testing.T) {
+	r := newPairRig(t)
+	startPairing(r)
+	r.s.say("status", errAns("timeout"))
+	d := r.view()
+	if !d.has("482913") || !d.has("pairing.waiting") || d.Refresh == 0 || d.button("cancel") == nil {
+		t.Fatalf("a slow look must keep the code and say waiting: %s", d.Raw)
+	}
+	if d.has(`"level":"error"`) || d.has("offline_retry") || d.has("notice.failed") {
+		t.Fatalf("a slow look is not an error and not offline: %s", d.Raw)
+	}
+	if txt := enLocale["payment_teya.pairing.waiting"]; !strings.Contains(txt, "Waiting for the card machine") {
+		t.Errorf("waiting text = %q", txt)
+	}
+	// It keeps looking, and adopts the pairing the moment the cloud answers.
+	r.s.say("status", statusDone, statusPaired)
+	if d := r.view(); !d.has("pairing.paired") {
+		t.Fatalf("the next good answer completes the pairing: %s", d.Raw)
+	}
+}
+
+func TestSlowStatusWhenIdleIsACheckNotAnError(t *testing.T) {
+	r := newPairRig(t)
+	r.s.say("status", errAns("timeout"))
+	d := r.view()
+	if len(d.Components) != 1 || d.Components[0]["level"] != "info" || !d.has("pairing.checking") || d.Refresh == 0 {
+		t.Fatalf("a slow look when idle says it is checking and looks again: %s", d.Raw)
 	}
 }
 
@@ -795,7 +849,7 @@ func readManifest(t *testing.T) map[string]any {
 
 func TestManifestDeclaresTheProviderSlotAndNoPairingHook(t *testing.T) {
 	m := readManifest(t)
-	if m["version"] != "0.4.0" || m["canonical_type"] != "payment" {
+	if m["version"] != "0.4.1" || m["canonical_type"] != "payment" {
 		t.Fatalf("version %v type %v", m["version"], m["canonical_type"])
 	}
 	perms := fmt.Sprint(m["permissions"])
