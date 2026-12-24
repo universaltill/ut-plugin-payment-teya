@@ -84,6 +84,10 @@ func errCode(raw []byte) string {
 	return e.Error.Code
 }
 
+// errKeyReused: Teya already holds a request under our Idempotency-Key with
+// another body (or for another payment). A request of this sale exists.
+const errKeyReused = "key_reused"
+
 func errBody(code string) []byte { return []byte(`{"error":{"code":"` + code + `"}}`) }
 
 // call runs one semantic op through the relay. ok=false: no answer at all (a
@@ -185,7 +189,7 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 		return relayEnv{Params: map[string]string{"id": str(m, "id")}, Body: map[string]any{"status": "CANCELLING"}}, ""
 	case opPaymentList:
 		q := map[string]string{}
-		for _, k := range []string{"status", "transaction_type", "limit"} {
+		for _, k := range []string{"status", "transaction_type", "merchant_reference", "limit"} {
 			if v := str(m, k); v != "" {
 				q[k] = v
 			}
@@ -249,6 +253,8 @@ func teyaFail(op string, status int, body json.RawMessage) []byte {
 		return errBody("unauthorized")
 	case status == 403:
 		return errBody("refund_denied")
+	case status == 409 && (op == opPaymentStart || op == opRefundCard) && keyReused(e.Code):
+		return errBody(errKeyReused) // never "busy": the request may be paid
 	case status == 409 && (op == opPaymentStart || op == opRefundCard):
 		return errBody("terminal_busy")
 	case status == 409 && e.Code == "REQUEST_IN_PROGRESS":
@@ -359,7 +365,8 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 			if !ok {
 				continue
 			}
-			items = append(items, map[string]any{"terminal_id": ref, "status": str(r, "status")})
+			items = append(items, map[string]any{"terminal_id": ref, "status": str(r, "status"),
+				"id": str(r, "payment_request_id"), "merchant_reference": str(r, "merchant_reference")})
 		}
 		out["items"] = items
 	case opTerminalsList:
@@ -448,4 +455,14 @@ func cannotCancel(body json.RawMessage) bool {
 		Code string `json:"code"`
 	}
 	return json.Unmarshal(body, &e) == nil && strings.HasPrefix(e.Code, "CANNOT_CANCEL_")
+}
+
+// keyReused: the documented 409 codes of a start whose Idempotency-Key is taken
+// (spec createPaymentV3; the guide "Use of Idempotency Key" names the longer one).
+func keyReused(code string) bool {
+	switch code {
+	case "IDEMPOTENCY_KEY_REUSED", "DIFFERENT_REQUEST_BODY_FOR_THE_SAME_IDEMPOTENCY_KEY", "LOCAL_PAYMENT_REQUEST_MISMATCH":
+		return true
+	}
+	return false
 }

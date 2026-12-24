@@ -210,6 +210,10 @@ type attempt struct {
 	// Done: the request ended without a payment AND the till was told so. Only
 	// then is the next call of the same event a new try (a new request).
 	Done bool `json:"d,omitempty"`
+	// Clean: the start was refused before anything reached Teya. A record with
+	// neither a request id nor this flag means a request MAY exist (the answer
+	// was lost, the till stopped the call, or an older plugin wrote it).
+	Clean bool `json:"c,omitempty"`
 }
 
 func loadAttempts(kv kvStore) []attempt {
@@ -267,6 +271,8 @@ type charger struct {
 	req   request
 	start time.Time
 	seq   int // the try of this event the request in hand belongs to
+	// noSlip: do not read the card slip of a paid request (payment.teya.status).
+	noSlip bool
 }
 
 func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
@@ -340,7 +346,7 @@ func (c *charger) paid(s *payStatus) outcome {
 		extra = 0
 	}
 	o := outcome{approved: true, ref: ref, auth: s.AuthCode, tip: extra}
-	if c.req.Kind == "" && s.ID != "" && c.canCall() {
+	if c.req.Kind == "" && !c.noSlip && s.ID != "" && c.canCall() {
 		// [U] the slip text of a REFUND request is not documented: sales only.
 		o.receipt = c.slip(s.ID)
 	}
@@ -444,6 +450,11 @@ func (c *charger) run() outcome {
 // outcome.ref.
 func (c *charger) startRequest(seq int) (outcome, bool) {
 	r := c.req
+	prior, had := findAttempt(c.kv, r.Event)
+	// maybeSent: an earlier start of this same try may be at Teya. From then on
+	// a refusal is not proof that nothing was started.
+	maybeSent := had && prior.Seq == seq && prior.ID == "" && !prior.Clean
+	ref := r.merchantRef(seq)
 	if err := putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix()}); err != nil {
 		// Not fatal: the key is deterministic, so a retry replays the same request.
 		logf("teya: attempt record refused: %v", err)
@@ -453,14 +464,13 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		"terminal_id":        r.Reader,
 		"amount_minor":       r.Amount,
 		"currency":           strings.ToUpper(r.Currency),
-		"merchant_reference": idemKey("ref", r.Event, strconv.Itoa(seq)),
+		"merchant_reference": ref,
 		"tip_minor":          r.Tip,
 	}
 	op := opPaymentStart
 	if r.Kind == kindRefundCard { // its own keys: never the replay of a sale
 		op = opRefundCard
 		body["idempotency_key"] = idemKey(r.Event, strconv.Itoa(seq), kindRefundCard)
-		body["merchant_reference"] = idemKey("ref", r.Event, strconv.Itoa(seq), kindRefundCard)
 	}
 	if !c.canCall() {
 		return refused(declineUnknown), false // no time for a whole call: never start one
@@ -471,6 +481,7 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		// once: the Idempotency-Key makes Teya replay the request it already
 		// has (or create it if it never arrived). No second answer = unknown
 		// (pending), never a decline.
+		maybeSent = true
 		if !c.canCall() {
 			return refused(declineUnknown), false // the repeat must fit before the gate kill
 		}
@@ -480,13 +491,20 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		}
 	}
 	if code := errCode(raw); code != "" {
-		return refused(brokerDecline(code)), false
+		reason := brokerDecline(code)
+		if maybeSent || code == errKeyReused {
+			return c.recoverRequest(ref)
+		}
+		if reason != declineUnknown { // refused before anything was created
+			_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix(), Clean: true})
+		}
+		return refused(reason), false
 	}
 	var created struct {
 		ID string `json:"id"`
 	}
 	if json.Unmarshal(raw, &created) != nil || created.ID == "" {
-		return refused(declineUnknown), false
+		return c.recoverRequest(ref) // accepted, but the answer has no id
 	}
 	_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, ID: created.ID, At: c.clk.now().Unix()})
 	return outcome{ref: created.ID}, true

@@ -147,11 +147,14 @@ func main() {
 	case strings.HasSuffix(ev.Type, ".cancel"):
 		_, _ = os.Stdout.Write(append(cancelAnswer(b, hostStorage{}, p), '\n'))
 		os.Exit(0)
+	case strings.HasSuffix(ev.Type, ".status"): // [U] no caller in core yet (ut-docs#6577)
+		_, _ = os.Stdout.Write(append(statusAnswer(b, realClock{}, hostStorage{}, p), '\n'))
+		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".readers"):
 		_, _ = os.Stdout.Write(append(readersAnswer(b, p), '\n'))
 		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".refund"):
-		ref, reason := refundMain(b, realClock{}, ev)
+		ref, reason := refundMain(b, realClock{}, hostStorage{}, ev)
 		if reason != "" {
 			decline(p.Amount, p.Currency, reason)
 		}

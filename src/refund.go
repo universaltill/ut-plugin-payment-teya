@@ -91,8 +91,10 @@ const (
 
 // refundMain runs the plan. A refund failing after an earlier leg went through
 // is refund_partial; a retry with the same event id replays the done legs
-// (Idempotency-Key is per event + leg + amount).
-func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
+// (Idempotency-Key is per event + leg + amount). Each leg is recorded as open
+// before it is sent (settle.go): once a call may have reached Teya, a later
+// refusal is outcome_unknown, so nobody is told "not refunded" and refunds again.
+func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 	p := ev.Payload
 	legs, reason := planLegs(p)
 	if reason != "" {
@@ -101,8 +103,19 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 	done := 0
 	last := ""
 	for _, l := range legs {
+		key := idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10))
+		maybeSent := refundOpen(kv, key)
+		if !maybeSent {
+			if err := setRefundOpen(kv, key, true); err != nil {
+				logf("teya: refund not sent, it could not be recorded: %v", err)
+				if done > 0 {
+					return "", declineRefundPart
+				}
+				return "", declineRefundNotSent
+			}
+		}
 		req := map[string]any{
-			"idempotency_key":    idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
+			"idempotency_key":    key,
 			"merchant_reference": shortRef("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
 			"transaction_ref":    l.ref, // the payment's gateway_payment_id
 			"amount_minor":       l.amount,
@@ -110,15 +123,19 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 		}
 		raw, ok := call(b, opRefund, req)
 		for i := 1; i < refundRepeats && ok && errCode(raw) == "" && refundStatus(raw) == "PENDING"; i++ {
+			maybeSent = true
 			clk.sleep(refundWait)
 			raw, ok = call(b, opRefund, req)
 		}
-		fail := ""
+		fail, final := "", false // final: Teya's last word, or proof that nothing was sent
 		switch code := errCode(raw); {
 		case !ok:
 			fail = declineUnknown // a lost reply: the refund may have happened
 		case code != "":
-			fail = refundDecline(code)
+			if fail = refundDecline(code); maybeSent {
+				fail = declineUnknown // true of this call only, not of the one before
+			}
+			final = fail != declineUnknown
 		default:
 			var r struct {
 				Status string `json:"status"`
@@ -130,11 +147,16 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
 			// PENDING; never the payment words.
 			case r.Status == "FAILURE":
-				fail = declineRefundFailed
+				fail, final = declineRefundFailed, true
 			case r.Status != "SUCCESS": // PENDING or unclear: money may move
 				fail = declineUnknown
 			default:
-				last = r.ID
+				last, final = r.ID, true
+			}
+		}
+		if final {
+			if err := setRefundOpen(kv, key, false); err != nil {
+				logf("teya: refund record not closed: %v", err) // harmless: asked again under the same key
 			}
 		}
 		if fail != "" {
