@@ -101,6 +101,7 @@ type fakePOSLink struct {
 	tip          int64
 	status401    bool
 	refundCode   int
+	refundErr    string // the code in a refused refund's body ("" = FORBIDDEN, "-" = no readable body)
 	refundStatus string // the refund answer's status word (default SUCCESS)
 	refundPend   int    // the first n answers of a refund key say PENDING
 	calls        []string
@@ -329,7 +330,14 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.refundCode != 201 {
-			js(f.refundCode, map[string]any{"code": "FORBIDDEN"})
+			switch f.refundErr {
+			case "-":
+				js(f.refundCode, map[string]any{})
+			case "":
+				js(f.refundCode, map[string]any{"code": "FORBIDDEN"})
+			default:
+				js(f.refundCode, map[string]any{"code": f.refundErr})
+			}
 			return
 		}
 		key := r.Header.Get("Idempotency-Key")

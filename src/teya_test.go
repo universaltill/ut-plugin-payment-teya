@@ -572,11 +572,11 @@ func TestRefundWordsAndRefusals(t *testing.T) {
 		ref   string
 		want  string
 	}{
-		{"FAILURE", func(r *rig) { r.f.refundStatus = "FAILURE" }, "gw_pr_1", declineRefundFailed},
+		{"FAILURE", func(r *rig) { r.f.refundStatus = "FAILURE" }, "gw_pr_1", declineRefundDenied},
 		{"payment not found", func(*rig) {}, "gw_missing", declineRefundDenied},
 		{"over core's ceiling", func(r *rig) { r.b.bindRefund(400) }, "gw_pr_1", declineBadRefundAmt},
 		{"answer lost after sending", func(r *rig) { r.b.lose = opRefund }, "gw_pr_1", declineUnknown},
-		{"not connected", func(r *rig) { r.b.connect = false }, "gw_pr_1", "not_configured"},
+		{"not connected", func(r *rig) { r.b.connect = false }, "gw_pr_1", declineRefundNotSent},
 	}
 	for _, c := range cases {
 		r := newRig(t)

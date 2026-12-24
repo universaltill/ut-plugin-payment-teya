@@ -18,7 +18,6 @@ const (
 	declineTooManyLegs  = "too_many_original_payments"
 	declineBadRefundAmt = "invalid_refund_amount"
 	declineRefundPart   = "refund_partial"
-	declineRefundFailed = "refund_failed"
 	declineRefundDenied = "refund_denied"
 )
 
@@ -154,7 +153,7 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
 			// PENDING; never the payment words.
 			case r.Status == "FAILURE":
-				fail = declineRefundFailed
+				fail = declineRefundDenied
 				if done == 0 { // the first part failed: no other part was ever sent
 					mark(refundDone)
 				}
@@ -189,16 +188,20 @@ func refundStatus(raw []byte) string {
 	return r.Status
 }
 
+// refundDecline words a refusal for the till, which counts a refund as refused
+// only for the reasons on a fixed list (payment-provider-contract.md):
+// refund_denied = Teya refused it for good, refund_not_sent = nothing left the
+// till or the cloud. Everything else, also a code we do not know, is unknown.
 func refundDecline(code string) string {
 	switch code {
-	case "refund_denied", "card_required", "not_refundable", "foreign_payment", "no_dispatch":
+	case "refund_denied":
 		return declineRefundDenied
 	case "invalid_amount":
 		return declineBadRefundAmt // core's or the cloud's ceiling: nothing was sent
-	case "unauthorized", "unauthenticated":
-		return declineAuthFailed
-	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
-		return code
+	case "foreign_payment", "no_dispatch", "unauthorized", "unauthenticated", "device_role_forbidden",
+		"not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
+		logf("teya: refund not sent: %s", code)
+		return declineRefundNotSent
 	}
-	return declineUnknown // offline/failed/5xx: never claim "failed" without proof
+	return declineUnknown // offline/failed/5xx: never claim a refusal without proof
 }

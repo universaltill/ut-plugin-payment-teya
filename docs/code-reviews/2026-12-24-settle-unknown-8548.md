@@ -24,6 +24,22 @@ No sandbox, no card machine.
 | Low: exact reference, a paid one wins | Tests added; both mutations now fail the suite |
 | Low: HUF | Refused for sales, refunds, display and tabs |
 
+## Refund codes for the till's fixed list
+
+The till will count a refund as refused only for reasons on a fixed list (`payment-provider-contract.md`, universal-till#3128).
+`refund_failed` and `provider_unavailable` are not on it, so a plain refusal would have stayed open.
+
+| Sent | When |
+|---|---|
+| `refund_denied` | Teya's final FAILURE; 400 with a code, 401, 403, 404, 409 CONFLICT, 422, 429 |
+| `refund_not_sent` | Refused by the till or the cloud relay before anything went to Teya; or it could not be recorded |
+| `outcome_unknown` | 5xx, 408, 400 UNKNOWN, 400 or 409 with no code, a reused key, a lost answer, still PENDING, a code we do not know, any refusal after an earlier send |
+| `refund_partial` | One part of a split refund went through (both tills keep it open) |
+
+`unknown_original_payment`, `too_many_original_payments`, `invalid_refund_amount` and `currency_unsupported` stay: they are on the list.
+Found on the way: a 400 whose body had no code was called refused, although it can be Teya's 400 UNKNOWN. It is unknown now.
+Till v0.45.0 treats only `outcome_unknown` and `refund_partial` as open, so each code means the same there.
+
 ## Risks to look at
 
 - **A refund can stay "unknown" for long.** If Teya refuses every repeat, the plugin never says "declined" for that refund.

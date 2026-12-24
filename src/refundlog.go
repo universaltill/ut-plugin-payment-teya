@@ -34,7 +34,7 @@ const (
 	refundDone  = "done"  // Teya gave the last word on every part that was sent
 	refundClean = "clean" // refused before anything was sent
 
-	// declineRefundNotSent: the refund could not be recorded, so it was not sent.
+	// declineRefundNotSent: nothing was sent (refused before it left, or not recorded).
 	declineRefundNotSent = "refund_not_sent"
 )
 

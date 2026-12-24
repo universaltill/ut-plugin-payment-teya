@@ -185,8 +185,8 @@ func TestRefundCleanRefusalStaysARefusal(t *testing.T) {
 	r := newRig(t)
 	r.b.refusals = map[string][]string{opRefund: {"rate_limited", "rate_limited"}}
 	for i := 0; i < 2; i++ { // nothing was ever sent: the second refusal is as clean as the first
-		if _, why := r.refund("e"); why != "provider_unavailable" {
-			t.Fatalf("try %d: nothing was sent, want provider_unavailable, got %q", i+1, why)
+		if _, why := r.refund("e"); why != declineRefundNotSent {
+			t.Fatalf("try %d: nothing was sent, want refund_not_sent, got %q", i+1, why)
 		}
 	}
 	if _, why := r.refund("e"); why != "" || len(r.f.refunds) != 1 {
@@ -197,7 +197,7 @@ func TestRefundCleanRefusalStaysARefusal(t *testing.T) {
 func TestRefundFinalFailureClosesTheRecord(t *testing.T) {
 	r := newRig(t)
 	r.f.refundStatus = "FAILURE"
-	if _, why := r.refund("e"); why != declineRefundFailed {
+	if _, why := r.refund("e"); why != declineRefundDenied {
 		t.Fatal(why)
 	}
 	if got := r.refundState("e"); got != refundDone {
