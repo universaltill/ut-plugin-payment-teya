@@ -274,7 +274,13 @@
           "main"
         ],
         "binding": "refund",
-        "amount": "/amount"
+        "amount": "/amount",
+        "body_fields": [
+          "/transaction_id",
+          "/amount",
+          "/currency",
+          "/merchant_reference"
+        ]
       },
       "refund_card": {
         "method": "POST",
