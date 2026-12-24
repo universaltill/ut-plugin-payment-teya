@@ -347,6 +347,7 @@ type relayOpSpec struct {
 	AccountField string   `json:"account_field"`
 	AccountQuery string   `json:"account_query"`
 	Roles        []string `json:"roles"`
+	BodyFields   []string `json:"body_fields"`
 }
 
 func manifestRelay(t *testing.T) map[string]relayOpSpec {
