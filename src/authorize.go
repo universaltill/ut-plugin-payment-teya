@@ -2,9 +2,12 @@ package main
 
 // payment.teya.authorize (ADR-0261 s3, s5, s7): start a POSLink payment
 // request on the chosen machine through the broker, follow it to a final
-// status, and never decline by guess. The till kills an authorize call at 30 s
-// (ut-docs#6304), so: poll to pollBudget, then ask for a cancel (only a
-// request: `SUCCESSFUL` over `CANCELLING` is paid), re-read to hardDeadline.
+// status, and never decline by guess. The till stops an authorize call at its
+// deadline, so: poll to the budget's poll time, then ask for a cancel (only a
+// request: `SUCCESSFUL` over `CANCELLING` is paid), re-read to its hard time.
+// The deadline is the entry's own `authorize_wait_seconds` (manifest.json),
+// which the till sends back in the payload (ut-docs#8740); a till that sends
+// none stops the call at 30 s (ut-docs#6304).
 
 import (
 	"encoding/json"
@@ -14,16 +17,22 @@ import (
 )
 
 const (
-	// The till kills authorize at 30 s and a broker call can take seconds: poll
-	// to 12 s, ask for a cancel, and start no call at or after 17 s (ADR-0261 s3).
+	// A till that sends no wait kills authorize at 30 s and a broker call can
+	// take seconds: poll to 12 s, ask for a cancel, and start no call at or
+	// after 17 s (ADR-0261 s3).
 	pollBudget   = 12 * time.Second
 	hardDeadline = 17 * time.Second
 	pollInterval = time.Second
-	// The till kills a payment handler at 30 s (gate) and bounds one relay call
-	// at 15 s. A call is made only when a whole one still fits before gateLimit;
-	// otherwise the outcome is unknown at once (review P1).
+	// After the first seconds the customer is reading the machine: ask less often.
+	slowPollAfter    = 15 * time.Second
+	slowPollInterval = 2 * time.Second
+	// The till bounds one relay call at 15 s. A call is made only when a whole
+	// one still fits before the budget's gate; otherwise the outcome is unknown
+	// at once (review P1).
 	relayCallMax = 15 * time.Second
 	gateLimit    = 29 * time.Second
+	// A declared wait below this is treated as the 30 s till.
+	minDeclaredWait = 60 * time.Second
 
 	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
 	maxAttempts = 8
@@ -37,11 +46,65 @@ const (
 	declineNoReader     = "reader_not_bound"
 	declineCurrency     = "currency_unsupported"
 	declineInvalidAmt   = "invalid_amount"
-	declineAuthFailed   = "teya_auth_failed"
-	declineBusy         = "terminal_busy"
+	declineAuthFailed   = "auth_failed" // core's own word (its message: sign in to the provider again)
+	declineBusy         = "reader_busy" // core's own word
 	declineOffline      = "reader_offline"
 	declineCardDeclined = "card_declined"
+	// declineFailed: Teya ended the request FAILED for a reason that is not the
+	// card's (or gave none). Nothing was charged.
+	declineFailed = "payment_failed"
 )
+
+// budget is the time plan of one authorize call.
+type budget struct {
+	poll time.Duration // follow the request until here, then ask for a cancel
+	hard time.Duration // no read starts at or after this
+	gate time.Duration // no call may still run here (the till stops us just after)
+}
+
+// budgetFor: wait is the deadline the till gave this call (0 = none sent).
+// After the poll time come one cancel call (at most relayCallMax) and about
+// 15 s of reads of its result; the last read starts at hard and still fits
+// before the gate. Teya always ends a request, so the reads go on as long as
+// the till allows.
+func budgetFor(wait time.Duration) budget {
+	if wait < minDeclaredWait {
+		return budget{poll: pollBudget, hard: hardDeadline, gate: gateLimit}
+	}
+	if wait > maxDeclaredWait {
+		wait = maxDeclaredWait
+	}
+	// The till's clock starts before ours (it waits for a call slot and loads
+	// the module first): keep 5 s, not 1 s, before its deadline.
+	return budget{poll: wait - 45*time.Second, hard: wait - 20*time.Second, gate: wait - 5*time.Second}
+}
+
+// maxDeclaredWait is the longest deadline the till ever gives (its own upper
+// bound); a larger value in the payload is not believed.
+const maxDeclaredWait = 5 * time.Minute
+
+// reasonByUser is Teya's status_reason of a request the customer (or the
+// cashier) cancelled on the machine itself (poslink-openapi.yaml).
+const reasonByUser = "CANCELLED_BY_USER"
+
+// cancelledCode names a request that ended CANCELLED. Teya saying the user did
+// it, the cashier's Cancel, or an end we never asked for is "cancelled"; only
+// our own cancel at the end of the wait is "reader_timeout".
+func cancelledCode(reason string, byCashier, timedOut bool) string {
+	if byCashier || !timedOut || strings.EqualFold(reason, reasonByUser) {
+		return declineCancelled
+	}
+	return declineTimeout
+}
+
+// failedCode names a request that ended FAILED. Teya may give a FAILED request
+// a CANCELLED_BY_* reason: who cancelled decides, as for CANCELLED.
+func failedCode(reason string, byCashier, timedOut bool) string {
+	if code := declineReason(reason); code != declineCancelled {
+		return code
+	}
+	return cancelledCode(reason, byCashier, timedOut)
+}
 
 // Teya payment-request statuses we rely on (sandbox-proven 2026-12-16: NEW >
 // IN_PROGRESS > SUCCESSFUL, CANCELLING > CANCELLED, FAILED). Everything else
@@ -97,22 +160,43 @@ func brokerDecline(code string) string {
 }
 
 // declineReason maps a final FAILED status to a standard decline code. The
-// Teya reason strings are UNVERIFIED (ADR-0261 [U], question 7): matching is
-// by substring and anything unmapped is a plain card decline, because Teya
-// said the payment failed (never decline on silence; that is outcome_unknown).
+// exact words are the status_reason enum of poslink-openapi.yaml
+// (RetrievePaymentRequestResponse); which of them the machines really send is
+// UNVERIFIED beyond the mock (ADR-0261 [U], question 7). EXPIRED and
+// NOTIFICATION_EXPIRED are read as "the request ran out of time" (a card the
+// issuer refuses is DECLINED_*). Anything else is "payment_failed": Teya said
+// FAILED, so nothing was charged, but we do not claim it was the card (never
+// decline on silence; that is outcome_unknown).
 func declineReason(r string) string {
+	switch strings.ToUpper(strings.TrimSpace(r)) {
+	case "DECLINED_ONLINE", "DECLINED_OFFLINE":
+		return declineCardDeclined
+	case "TIMEOUT", "EXPIRED", "NOTIFICATION_EXPIRED":
+		return declineTimeout
+	case "TERMINAL_UNREACHABLE":
+		return declineOffline
+	case "SUPERSEDED_BY_NEW_TRANSACTION", "TRANSACTION_ALREADY_IN_PROGRESS":
+		return declineBusy
+	case "UNSUPPORTED_CURRENCY":
+		return declineCurrency
+	case "CANCELLED_BY_USER", "CANCELLED_BY_EPOS":
+		return declineCancelled
+	case "CONNECTION_ERROR", "COMM_TIMEOUT", "CARD_PROCESSING_ERROR", "UNKNOWN",
+		"FEATURE_NOT_ACTIVATED_UNREFERENCED_REFUNDS", "":
+		return declineFailed
+	}
 	r = strings.ToLower(r)
 	switch {
 	case strings.Contains(r, "insufficient"):
 		return "insufficient_funds"
-	case strings.Contains(r, "expired"):
+	case strings.Contains(r, "card_expired"), strings.Contains(r, "expired_card"):
 		return "expired_card"
 	case strings.Contains(r, "pin"):
 		return "pin_required"
-	case strings.Contains(r, "terminal"), strings.Contains(r, "communication"), strings.Contains(r, "timeout"):
-		return "terminal_error"
+	case strings.Contains(r, "declin"):
+		return declineCardDeclined
 	}
-	return declineCardDeclined
+	return declineFailed
 }
 
 // ---- attempt records: one bounded key ----
@@ -122,6 +206,9 @@ type attempt struct {
 	Seq   int    `json:"s"`
 	ID    string `json:"id,omitempty"` // Teya payment request id once acknowledged
 	At    int64  `json:"at"`
+	// Done: the request ended without a payment AND the till was told so. Only
+	// then is the next call of the same event a new try (a new request).
+	Done bool `json:"d,omitempty"`
 }
 
 func loadAttempts(kv kvStore) []attempt {
@@ -163,6 +250,9 @@ type request struct {
 	Currency string
 	Kind     string // "" = a sale; kindRefundCard = an unreferenced refund on the machine
 	Tip      int64  // minor units INSIDE Amount (Amount includes the tip), sent as requested_amount.tip
+	// Wait is the deadline the till gave this call (payload
+	// authorize_wait_seconds); 0 = a till that sends none (30 s).
+	Wait time.Duration
 }
 
 // kindRefundCard: the customer taps the card to be refunded (Teya REFUND
@@ -175,12 +265,28 @@ type charger struct {
 	kv    kvStore
 	req   request
 	start time.Time
+	seq   int // the try of this event the request in hand belongs to
 }
 
 func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
 
+func (c *charger) plan() budget { return budgetFor(c.req.Wait) }
+
 // canCall: a whole relay call still fits before the till's gate kill.
-func (c *charger) canCall() bool { return c.elapsed()+relayCallMax <= gateLimit }
+func (c *charger) canCall() bool { return c.elapsed()+relayCallMax <= c.plan().gate }
+
+// ended reports a request that finished without a payment and records that the
+// till was told: the next call of the same event is then a new try.
+func (c *charger) ended(id, reason string) outcome {
+	if id != "" {
+		if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix(), Done: true}); err != nil {
+			// The next Pay then reports this same end once more and stores it
+			// again; it never starts a second payment by itself.
+			logf("teya: ended record refused: %v", err)
+		}
+	}
+	return refused(reason)
+}
 
 func (c *charger) status(id string) (*payStatus, string) {
 	if !c.canCall() {
@@ -294,25 +400,34 @@ func (c *charger) run() outcome {
 		// The till re-sends the same event id when the cashier taps Pay again:
 		// settle the earlier request before creating another (ut-docs#1762).
 		seq, id = a.Seq, a.ID
-		if id != "" {
-			s, code := c.status(id)
+		c.seq = seq
+		switch {
+		case id != "" && a.Done:
+			// That request ended and the till was told. The till re-sends the SAME
+			// event id for the cashier's next try: a new key, a new request. A
+			// Cancel pressed on the finished request must not cancel the new one
+			// (found on the real sandbox, 2026-12-18: every retry after a Cancel
+			// was cancelled at once).
+			seq++
+			id = ""
+			_ = c.kv.put(cancelKey, []byte(cancelNone)) // never an empty value: the host may refuse it
+		case id != "":
+			s, _ := c.status(id)
 			switch {
-			case s != nil && s.Status == stSuccessful:
-				return c.paid(s)
-			case s != nil && (s.Status == stFailed || s.Status == stCancelled):
-				seq++ // a finished request is never reused: a new key
-				id = ""
-				// The till re-sends the SAME event id for the cashier's second try. A
-				// Cancel pressed on the finished request must not cancel the new one
-				// (found on the real sandbox, 2026-12-18: every retry after a Cancel was
-				// cancelled at once).
-				_ = c.kv.put(cancelKey, []byte(cancelNone)) // never an empty value: the host may refuse it
 			case s == nil:
-				_ = code
 				return refused(declineUnknown) // no answer is never a decline
+			case s.Status == stSuccessful:
+				return c.paid(s)
+			case s.Status == stFailed:
+				// "Pay again" after an unknown answer SETTLES: the old request is
+				// reported, no new prompt is put on the machine (ut-docs#8740).
+				return c.ended(id, failedCode(s.Reason, cancelAsked(c.kv, r.Event), true))
+			case s.Status == stCancelled:
+				return c.ended(id, cancelledCode(s.Reason, cancelAsked(c.kv, r.Event), true))
 			}
 		}
 	}
+	c.seq = seq
 	if id == "" {
 		o, started := c.startRequest(seq)
 		if !started {
@@ -377,17 +492,20 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 }
 
 func (c *charger) follow(id string) outcome {
+	plan := c.plan()
 	cancelSent := false // we have asked Teya to cancel (cashier or timeout)
 	byCashier := false
-	for c.elapsed() < pollBudget {
+	for c.elapsed() < plan.poll {
 		if s, code := c.status(id); s != nil {
 			switch s.Status {
 			case stSuccessful:
 				return c.paid(s)
 			case stFailed:
-				return refused(declineReason(s.Reason))
+				return c.ended(id, failedCode(s.Reason, byCashier, false))
 			case stCancelled:
-				return refused(declineCancelled)
+				// Ended while we were still waiting: the customer or the cashier
+				// (on the machine or on the till), never our timeout.
+				return c.ended(id, cancelledCode(s.Reason, byCashier, false))
 			}
 		} else if code != "" {
 			logf("teya: status poll error %s", code) // transient: keep polling
@@ -399,31 +517,33 @@ func (c *charger) follow(id string) outcome {
 			_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
 			cancelSent, byCashier = true, true
 		}
-		c.clk.sleep(pollInterval)
+		if c.elapsed() >= slowPollAfter {
+			c.clk.sleep(slowPollInterval)
+		} else {
+			c.clk.sleep(pollInterval)
+		}
 	}
 	// Out of time: ask for a cancel (only a request), then read what happened.
 	if !cancelSent && c.canCall() {
 		_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
 	}
-	byCashier = byCashier || cancelAsked(c.kv, c.req.Event)
 	for {
 		if !c.canCall() {
 			return refused(declineUnknown) // pending: a read could outlive the gate
 		}
 		if s, _ := c.status(id); s != nil {
+			// The cashier may press Cancel while we read: look each time.
+			byCashier = byCashier || cancelAsked(c.kv, c.req.Event)
 			switch s.Status {
 			case stSuccessful:
 				return c.paid(s) // paid wins over cancel
 			case stFailed:
-				return refused(declineReason(s.Reason))
+				return c.ended(id, failedCode(s.Reason, byCashier, true))
 			case stCancelled:
-				if byCashier {
-					return refused(declineCancelled)
-				}
-				return refused(declineTimeout)
+				return c.ended(id, cancelledCode(s.Reason, byCashier, true))
 			}
 		}
-		if c.elapsed() >= hardDeadline {
+		if c.elapsed() >= plan.hard {
 			return refused(declineUnknown) // pending, never declined by guess
 		}
 		c.clk.sleep(pollInterval)

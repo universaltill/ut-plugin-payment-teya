@@ -45,8 +45,8 @@ func TestAuthorizeDeclineReasons(t *testing.T) {
 		"INSUFFICIENT_FUNDS": "insufficient_funds",
 		"CARD_EXPIRED":       "expired_card",
 		"PIN_REQUIRED":       "pin_required",
-		"TERMINAL_ERROR":     "terminal_error",
-		"some new reason":    "card_declined",
+		"DECLINED_ONLINE":    "card_declined",
+		"some new reason":    "payment_failed",
 	}
 	for reason, want := range cases {
 		r := newRig(t)

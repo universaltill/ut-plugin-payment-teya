@@ -158,7 +158,8 @@ func main() {
 		approve(p.Amount, p.Currency, ref, "", 0, "")
 	case strings.HasSuffix(ev.Type, ".authorize"):
 		c := &charger{b: b, clk: realClock{}, kv: hostStorage{}, start: start,
-			req: request{Event: ev.ID, Reader: p.ReaderID, Amount: p.Amount, Currency: p.Currency, Tip: p.TipAmount}}
+			req: request{Event: ev.ID, Reader: p.ReaderID, Amount: p.Amount, Currency: p.Currency, Tip: p.TipAmount,
+				Wait: time.Duration(p.WaitSeconds) * time.Second}}
 		if out := c.run(); out.approved {
 			approve(p.Amount, p.Currency, out.ref, out.auth, out.tip, out.receipt)
 		} else {
