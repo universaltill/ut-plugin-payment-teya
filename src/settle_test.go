@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,20 +52,121 @@ func TestRefundRefusedOnALaterTryIsStillUnknown(t *testing.T) {
 
 func TestRefundKilledMidCallIsRememberedAsOpen(t *testing.T) {
 	r := newRig(t)
-	seen := false
+	seen := ""
 	kb := &hookBroker{fakeBroker: r.b, before: func(op string) {
-		if op == opRefund && r.kv.get(openRefundsKey) != "" && r.kv.get(openRefundsKey) != "[]" {
-			seen = true // the till may stop the plugin from here on
+		if op == opRefund {
+			seen = r.refundState("e") // the till may stop the plugin from here on
 		}
 	}}
 	if _, why := refundMain(kb, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, OriginalPayments: oneLeg()})); why != "" {
 		t.Fatal(why)
 	}
-	if !seen {
-		t.Fatal("the refund must be recorded as open BEFORE it is sent")
+	if seen != refundOpen {
+		t.Fatalf("the refund must be recorded as open BEFORE it is sent, got %q", seen)
 	}
-	if loadOpenRefunds(r.kv) != nil {
-		t.Fatalf("a finished refund must not stay open: %s", r.kv.get(openRefundsKey))
+	if got := r.refundState("e"); got != refundDone {
+		t.Fatalf("a finished refund is marked done, not forgotten: %q", got)
+	}
+}
+
+// refundState is what the till remembers of a refund ("" = nothing).
+func (r *rig) refundState(event string) string {
+	h := refundHash(event)
+	for _, k := range refundSlotsOf(h) {
+		var rec refundRec
+		if json.Unmarshal([]byte(r.kv.get(k)), &rec) == nil && rec.Hash == h {
+			return rec.State
+		}
+	}
+	return ""
+}
+
+// A refund over two card payments (review H1): the first part went through, the
+// answer of the second was lost, and then everything is refused.
+func TestRefundOverTwoPaymentsIsNeverDeclinedOnceAPartWent(t *testing.T) {
+	for _, code := range []string{"rate_limited", "token_unavailable", "needs_reconnect", "op_not_allowed"} {
+		r := newRig(t)
+		a, b := int64(300), int64(200)
+		p := eventPayload{Amount: 500, Currency: "GBP", OriginalPayments: []origPayment{
+			{TransactionRef: "gw_pr_1", Amount: 300, RefundAmount: &a}, {TransactionRef: "gw_pr_2", Amount: 300, RefundAmount: &b}}}
+		n := 0
+		lb := &hookBroker{fakeBroker: r.b, before: func(op string) {
+			if n++; n == 2 {
+				r.b.lose = opRefund
+			}
+		}}
+		if _, why := refundMain(lb, r.clk, r.kv, refundEv("e", p)); why != declineRefundPart {
+			t.Fatalf("setup: want refund_partial, got %q", why)
+		}
+		if len(r.f.refunds) != 2 {
+			t.Fatalf("setup: both parts are at Teya, got %d", len(r.f.refunds))
+		}
+		r.b.refusals = map[string][]string{opRefund: {code}}
+		if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", p)); why != declineUnknown {
+			t.Errorf("%s: a decline frees a new key and pays twice, want outcome_unknown, got %q", code, why)
+		}
+		if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", p)); why != "" || len(r.f.refunds) != 2 {
+			t.Errorf("%s: then the same two refunds are found, got %q refunds=%d", code, why, len(r.f.refunds))
+		}
+	}
+}
+
+// The first part went through and the second was cleanly refused in the SAME
+// call: the refund as a whole was sent, so it must not be recorded as "clean".
+func TestRefundSecondPartRefusedAtOnceStaysMarked(t *testing.T) {
+	r := newRig(t)
+	a, b := int64(300), int64(200)
+	p := eventPayload{Amount: 500, Currency: "GBP", OriginalPayments: []origPayment{
+		{TransactionRef: "gw_pr_1", Amount: 300, RefundAmount: &a}, {TransactionRef: "gw_pr_2", Amount: 300, RefundAmount: &b}}}
+	r.b.refusals = map[string][]string{opRefund: {"", "rate_limited", "rate_limited"}}
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", p)); why != declineRefundPart {
+		t.Fatalf("got %q", why)
+	}
+	if got := r.refundState("e"); got != refundOpen {
+		t.Fatalf("a part was refunded, the record says %q", got)
+	}
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", p)); why != declineUnknown {
+		t.Fatalf("asked again and refused: want outcome_unknown, got %q", why)
+	}
+}
+
+// Done, but the till was stopped before it heard: it asks again.
+func TestFinishedRefundAskedAgainIsNeverDeclined(t *testing.T) {
+	r := newRig(t)
+	if _, why := r.refund("e"); why != "" {
+		t.Fatal(why)
+	}
+	r.b.refusals = map[string][]string{opRefund: {"rate_limited"}}
+	if _, why := r.refund("e"); why != declineUnknown {
+		t.Fatalf("the refund was made: want outcome_unknown, got %q", why)
+	}
+}
+
+func TestRefundWithAnUnreadableRecordIsNotSent(t *testing.T) {
+	r := newRig(t)
+	r.b.lose = opRefund
+	_, _ = r.refund("e")
+	before := len(r.b.log)
+	kept := map[string]string{}
+	for k, v := range r.kv.m {
+		kept[k] = v
+	}
+	r.kv.broken = true
+	if _, why := r.refund("e"); why != declineUnknown || len(r.b.log) != before {
+		t.Fatalf("the till cannot see whether it was sent: unknown and no call, got %q", why)
+	}
+	r.kv.broken = false
+	for k, v := range kept {
+		if r.kv.m[k] != v {
+			t.Fatalf("an unreadable record was overwritten: %s", k)
+		}
+	}
+	// a damaged value is unreadable too
+	for k := range r.kv.m {
+		r.kv.m[k] = "{not json"
+	}
+	if _, why := r.refund("e"); why != declineUnknown || len(r.b.log) != before {
+		t.Fatalf("damaged record: got %q", why)
 	}
 }
 
@@ -97,23 +200,88 @@ func TestRefundFinalFailureClosesTheRecord(t *testing.T) {
 	if _, why := r.refund("e"); why != declineRefundFailed {
 		t.Fatal(why)
 	}
-	if loadOpenRefunds(r.kv) != nil {
-		t.Fatal("Teya said FAILURE: that refund is not open any more")
+	if got := r.refundState("e"); got != refundDone {
+		t.Fatalf("Teya said FAILURE: that refund is over, got %q", got)
 	}
 }
 
-func TestOpenRefundRecordIsBounded(t *testing.T) {
+func TestRefundListFullRefusesInsteadOfForgetting(t *testing.T) {
 	r := newRig(t)
-	for i := 0; i < maxOpenRefunds+20; i++ {
-		if err := setRefundOpen(r.kv, idemKey("refund", string(rune('a'+i%26)), time.Duration(i).String()), true); err != nil {
-			t.Fatal(err)
+	fill := func(state string, at time.Time) {
+		for _, k := range refundSlotsOf(refundHash("e")) {
+			b, _ := json.Marshal(refundRec{Hash: "of-another-refund-" + k, State: state, At: at.Unix()})
+			r.kv.m[k] = string(b)
 		}
 	}
-	if n := len(loadOpenRefunds(r.kv)); n != maxOpenRefunds {
-		t.Fatalf("want %d records, got %d", maxOpenRefunds, n)
+	old := r.clk.now().Add(-refundKeep - time.Hour)
+	for _, c := range []struct {
+		state string
+		at    time.Time
+	}{{refundOpen, r.clk.now()}, {refundOpen, old}, {refundDone, r.clk.now()}} {
+		fill(c.state, c.at)
+		if _, why := r.refund("e"); why != declineRefundNotSent || len(r.b.log) != 0 {
+			t.Fatalf("%s: no free place: refuse and send nothing, got %q", c.state, why)
+		}
+		for _, k := range refundSlotsOf(refundHash("e")) {
+			if !strings.Contains(r.kv.m[k], "of-another-refund-") {
+				t.Fatal("another refund was forgotten")
+			}
+		}
 	}
-	if n := len(r.kv.get(openRefundsKey)); n > 64*1024 {
-		t.Fatalf("over the host's value cap: %d", n)
+	fill(refundDone, old) // finished long ago: its place may be used again
+	if _, why := r.refund("e"); why != "" {
+		t.Fatalf("got %q", why)
+	}
+}
+
+func TestTwoRefundsAtOnceKeepBothMarks(t *testing.T) {
+	r := newRig(t)
+	slot := refundSlotsOf(refundHash("e"))[0]
+	other, _ := json.Marshal(refundRec{Hash: "other", State: refundOpen, At: r.clk.now().Unix()})
+	r.kv.afterPut = func(k string) { // another refund took the same place at the same moment
+		if k == slot {
+			r.kv.afterPut = nil
+			r.kv.m[slot] = string(other)
+		}
+	}
+	r.b.lose = opRefund
+	if _, why := r.refund("e"); why != declineUnknown {
+		t.Fatal(why)
+	}
+	if r.kv.m[slot] != string(other) || r.refundState("e") != refundOpen {
+		t.Fatalf("both refunds must stay marked: %q / %q", r.kv.m[slot], r.refundState("e"))
+	}
+}
+
+func TestRefundRecordsFitTheHostStore(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 5000; i++ {
+		for _, k := range refundSlotsOf(refundHash(strconv.Itoa(i))) {
+			seen[k] = true
+		}
+	}
+	if len(seen) > refundSlots || refundSlots > 900 { // the host allows 1,024 keys a plugin and has no delete
+		t.Fatalf("%d keys", len(seen))
+	}
+}
+
+// Teya counts whole forints in a payment and 1/100 in a refund: until that is
+// built and tested, no amount in HUF is sent at all.
+func TestForintIsRefused(t *testing.T) {
+	r := newRig(t)
+	for _, cur := range []string{"HUF", "huf", " huf "} {
+		if o := r.pay("e", termRef, 50000, cur); o.reason != declineCurrency {
+			t.Errorf("sale in %q: %+v", cur, o)
+		}
+		if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, Currency: cur, OriginalPayments: oneLeg()})); why != declineCurrency {
+			t.Errorf("refund in %q: %q", cur, why)
+		}
+		if _, ok := currency(map[string]any{"currency": cur}); ok {
+			t.Errorf("display or tab in %q was let through", cur)
+		}
+	}
+	if len(r.b.log) != 0 {
+		t.Fatal("something was sent")
 	}
 }
 
@@ -133,7 +301,7 @@ func TestStartRefusedAfterALostReplyIsUnknown(t *testing.T) {
 
 func TestStartRefusedOnALaterTryIsStillUnknownThenSettles(t *testing.T) {
 	r := newRig(t)
-	r.b.refusals = map[string][]string{opPaymentStart: {"", "offline", "rate_limited"}, opPaymentList: {"rate_limited"}}
+	r.b.refusals = map[string][]string{opPaymentStart: {"", "offline", "rate_limited"}, opPaymentList: {"rate_limited", "rate_limited"}}
 	r.b.lose = opPaymentStart
 	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
 		t.Fatalf("both answers lost: %+v", o)
@@ -291,6 +459,116 @@ func TestStatusFindsALostStartByOurReference(t *testing.T) {
 	}
 }
 
+// "Pay again" after a lost start: search first, start only when nothing is found.
+func TestPayAgainAfterALostStartSearchesBeforeItStarts(t *testing.T) {
+	r := newRig(t)
+	r.b.refusals = map[string][]string{opPaymentStart: {"", "offline"}}
+	r.b.lose = opPaymentStart
+	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
+		t.Fatalf("setup: %+v", o)
+	}
+	n := len(r.b.log)
+	if o := r.pay("e", termRef, 500, "GBP"); !o.approved {
+		t.Fatalf("%+v", o)
+	}
+	if r.b.log[n] != opPaymentList || contains(r.b.log[n:], opPaymentStart) {
+		t.Fatalf("want a search and no new start, got %v", r.b.log[n:])
+	}
+	// never arrived: the search finds nothing and the same start is sent
+	r = newRig(t)
+	_ = putAttempt(r.kv, attempt{Event: "e", At: r.clk.now().Unix()})
+	if o := r.pay("e", termRef, 500, "GBP"); !o.approved || len(r.f.reqs) != 1 || r.b.log[0] != opPaymentList {
+		t.Fatalf("%+v %v", o, r.b.log)
+	}
+}
+
+func (r *rig) finder() *charger {
+	return &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "e"}}
+}
+
+func TestFindRequestTakesOnlyOurExactReference(t *testing.T) {
+	r := newRig(t)
+	r.f.ignoreRef = true
+	for _, ref := range []string{"ours-2", "our", "OURS", ""} {
+		r.f.reqs["pr_"+ref] = &fakeRequest{ID: "pr_" + ref, Terminal: termUUID, Ref: ref, Status: "SUCCESSFUL", Amount: 500, Created: r.clk.now()}
+	}
+	if id := r.finder().findRequest("ours"); id != "" {
+		t.Fatalf("took the payment of another sale: %s", id)
+	}
+	r.f.reqs["pr_x"] = &fakeRequest{ID: "pr_x", Terminal: termUUID, Ref: "ours", Status: "NEW", Created: r.clk.now()}
+	if id := r.finder().findRequest("ours"); id != "pr_x" {
+		t.Fatalf("got %q", id)
+	}
+}
+
+func TestFindRequestAPaidOneWins(t *testing.T) {
+	for i := 0; i < 20; i++ { // the fake lists in map order: either may come first
+		r := newRig(t)
+		r.f.tapAfter = 0
+		for id, st := range map[string]string{"pr_1": "CANCELLED", "pr_2": "SUCCESSFUL", "pr_3": "NEW"} {
+			r.f.reqs[id] = &fakeRequest{ID: id, Terminal: termUUID, Ref: "ours", Status: st, Created: r.clk.now()}
+		}
+		if id := r.finder().findRequest("ours"); id != "pr_2" {
+			t.Fatalf("got %q, want the paid one", id)
+		}
+	}
+}
+
+func TestUnsettledSalesAreNeverPushedOut(t *testing.T) {
+	r := newRig(t)
+	at := r.clk.now().Unix()
+	_ = putAttempt(r.kv, attempt{Event: "unknown", At: at})
+	for i := 0; i < 3*maxAttempts; i++ {
+		if err := putAttempt(r.kv, attempt{Event: "over-" + strconv.Itoa(i), ID: "x", At: at, Done: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := findAttempt(r.kv, "unknown"); !ok {
+		t.Fatal("a sale that may be paid was forgotten")
+	}
+	for i := 0; i < maxOpenAttempts; i++ {
+		_ = putAttempt(r.kv, attempt{Event: "open-" + strconv.Itoa(i), At: at})
+	}
+	if o := r.pay("new", termRef, 500, "GBP"); o.reason != "terminal_start_failed" || len(r.b.log) != 0 {
+		t.Fatalf("no place left: refuse and send nothing, got %+v", o)
+	}
+	if _, ok := findAttempt(r.kv, "unknown"); !ok {
+		t.Fatal("forgotten when full")
+	}
+	r.clk.sleep(attemptKeep + time.Hour)
+	if o := r.pay("new", termRef, 500, "GBP"); !o.approved {
+		t.Fatalf("a week later the old ones make room: %+v", o)
+	}
+}
+
+func TestSaleWithAnUnreadableRecordIsNotSent(t *testing.T) {
+	r := newRig(t)
+	r.kv.m[attemptsKey] = "{damaged"
+	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown || len(r.b.log) != 0 || r.kv.m[attemptsKey] != "{damaged" {
+		t.Fatalf("got %+v log %v", o, r.b.log)
+	}
+	r.kv.broken = true
+	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown || len(r.b.log) != 0 {
+		t.Fatalf("got %+v", o)
+	}
+}
+
+func TestUnrecordedSaleRefusedIsUnknown(t *testing.T) {
+	r := newRig(t)
+	r.kv.refuse = true
+	r.b.refusals = map[string][]string{opPaymentStart: {"rate_limited"}, opPaymentList: {"rate_limited"}}
+	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
+		t.Fatalf("the till kept no record, so it cannot say this was the first call: %+v", o)
+	}
+}
+
+func TestAValueThatGrewWhileReadIsNotMissing(t *testing.T) {
+	n := int32(5000)
+	if _, rc := readGrow(func([]byte) int32 { n += 1000; return n }); rc == -1 || rc >= 0 {
+		t.Fatalf("rc %d reads as \"no such key\"", rc)
+	}
+}
+
 // ---- manifest ----
 
 func TestPairingCodeIsShownNoLongerThanTeyaKeepsIt(t *testing.T) {
@@ -313,6 +591,11 @@ func TestPairingCodeIsShownNoLongerThanTeyaKeepsIt(t *testing.T) {
 	// has expired" is a mandatory certification test (docs.teya.com/poslink/test).
 	if m.Connect.Pairing.TTL != 300 {
 		t.Errorf("the pairing code lives 300 s at Teya, the manifest lets it show for %d s", m.Connect.Pairing.TTL)
+	}
+	for name, op := range m.Connect.Relay { // pkg/manifest/connect.go: a ninth name refuses the whole block
+		if len(op.Query) > 8 {
+			t.Errorf("%s: %d query names, the cloud allows 8", name, len(op.Query))
+		}
 	}
 	if !contains(m.Connect.Relay[opPaymentList].Query, "merchant_reference") {
 		t.Error("payment_list must allow the merchant_reference filter")

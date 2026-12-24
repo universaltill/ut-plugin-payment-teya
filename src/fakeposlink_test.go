@@ -44,20 +44,34 @@ func (c *fakeClock) now() time.Time        { return c.t }
 func (c *fakeClock) sleep(d time.Duration) { c.t = c.t.Add(d) }
 
 type memKV struct {
-	m       map[string]string
-	refuse  bool
-	puts    int
-	maxKeys int
+	m        map[string]string
+	refuse   bool
+	broken   bool // every read fails (not "no such key")
+	puts     int
+	afterPut func(key string) // another plugin call writing in between
+	maxKeys  int
 }
 
-func newKV() *memKV                    { return &memKV{m: map[string]string{}} }
-func (k *memKV) get(key string) string { return k.m[key] }
+func newKV() *memKV { return &memKV{m: map[string]string{}} }
+func (k *memKV) get(key string) string {
+	v, _ := k.read(key)
+	return v
+}
+func (k *memKV) read(key string) (string, error) {
+	if k.broken {
+		return "", fmt.Errorf("unreadable")
+	}
+	return k.m[key], nil
+}
 func (k *memKV) put(key string, v []byte) error {
 	if k.refuse {
 		return fmt.Errorf("refused")
 	}
 	k.puts++
 	k.m[key] = string(v)
+	if k.afterPut != nil {
+		k.afterPut(key)
+	}
 	return nil
 }
 
@@ -104,6 +118,7 @@ type fakePOSLink struct {
 	// lists the CANNOT_CANCEL_* body among the 200 examples; 409 is also possible).
 	cannotCancelHTTP int
 	reusedCode       string // the code of a 409 for a key reused with another body
+	ignoreRef        bool   // the list ignores merchant_reference
 }
 
 type fakePairing struct{ ID, Code, Key string }
@@ -270,7 +285,7 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 		for _, rq := range f.reqs {
 			f.view(rq)
 			if (q.Get("status") == "" || q.Get("status") == rq.Status) && (q.Get("terminal_id") == "" || q.Get("terminal_id") == rq.Terminal) &&
-				(q.Get("merchant_reference") == "" || q.Get("merchant_reference") == rq.Ref) { // exact match (docs, 2026-12)
+				(f.ignoreRef || q.Get("merchant_reference") == "" || q.Get("merchant_reference") == rq.Ref) { // exact match (docs, 2026-12)
 				items = append(items, map[string]any{"payment_request_id": rq.ID, "status": rq.Status, "terminal_id": rq.Terminal, "merchant_reference": rq.Ref})
 			}
 		}

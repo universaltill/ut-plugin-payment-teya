@@ -229,8 +229,7 @@
           "start_date_time",
           "end_date_time",
           "limit",
-          "offset",
-          "sort"
+          "offset"
         ],
         "account_query": "store_id",
         "roles": [

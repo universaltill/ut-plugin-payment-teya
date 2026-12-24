@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 )
@@ -91,31 +92,36 @@ const (
 
 // refundMain runs the plan. A refund failing after an earlier leg went through
 // is refund_partial; a retry with the same event id replays the done legs
-// (Idempotency-Key is per event + leg + amount). Each leg is recorded as open
-// before it is sent (settle.go): once a call may have reached Teya, a later
-// refusal is outcome_unknown, so nobody is told "not refunded" and refunds again.
+// (Idempotency-Key is per event + leg + amount). A decline is said only when no
+// leg of this refund can have reached Teya, in this call or an earlier one
+// (refundlog.go); otherwise it is outcome_unknown, so nobody refunds again.
 func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 	p := ev.Payload
 	legs, reason := planLegs(p)
 	if reason != "" {
 		return "", reason
 	}
+	if unsupportedCurrency(p.Currency) {
+		return "", declineCurrency
+	}
+	slot, sent, err := claimRefund(kv, clk, ev.ID)
+	if err != nil {
+		logf("teya: refund not sent: %v", err)
+		if errors.Is(err, errRefundUnreadable) {
+			return "", declineUnknown // an earlier call may have been sent: we cannot see it
+		}
+		return "", declineRefundNotSent
+	}
+	mark := func(state string) {
+		if err := putRefund(kv, clk, slot, refundHash(ev.ID), state); err != nil {
+			logf("teya: refund record not updated: %v", err) // it stays open: the safe side
+		}
+	}
 	done := 0
 	last := ""
 	for _, l := range legs {
-		key := idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10))
-		maybeSent := refundOpen(kv, key)
-		if !maybeSent {
-			if err := setRefundOpen(kv, key, true); err != nil {
-				logf("teya: refund not sent, it could not be recorded: %v", err)
-				if done > 0 {
-					return "", declineRefundPart
-				}
-				return "", declineRefundNotSent
-			}
-		}
 		req := map[string]any{
-			"idempotency_key":    key,
+			"idempotency_key":    refundKey(ev.ID, l),
 			"merchant_reference": shortRef("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
 			"transaction_ref":    l.ref, // the payment's gateway_payment_id
 			"amount_minor":       l.amount,
@@ -123,19 +129,20 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 		}
 		raw, ok := call(b, opRefund, req)
 		for i := 1; i < refundRepeats && ok && errCode(raw) == "" && refundStatus(raw) == "PENDING"; i++ {
-			maybeSent = true
+			sent = true
 			clk.sleep(refundWait)
 			raw, ok = call(b, opRefund, req)
 		}
-		fail, final := "", false // final: Teya's last word, or proof that nothing was sent
+		fail := ""
 		switch code := errCode(raw); {
 		case !ok:
 			fail = declineUnknown // a lost reply: the refund may have happened
 		case code != "":
-			if fail = refundDecline(code); maybeSent {
-				fail = declineUnknown // true of this call only, not of the one before
+			if fail = refundDecline(code); sent {
+				fail = declineUnknown // true of this call only, not of the ones before
+			} else if fail != declineUnknown {
+				mark(refundClean) // refused at the very first call: nothing was sent
 			}
-			final = fail != declineUnknown
 		default:
 			var r struct {
 				Status string `json:"status"`
@@ -147,16 +154,14 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
 			// PENDING; never the payment words.
 			case r.Status == "FAILURE":
-				fail, final = declineRefundFailed, true
+				fail = declineRefundFailed
+				if done == 0 { // the first part failed: no other part was ever sent
+					mark(refundDone)
+				}
 			case r.Status != "SUCCESS": // PENDING or unclear: money may move
 				fail = declineUnknown
 			default:
-				last, final = r.ID, true
-			}
-		}
-		if final {
-			if err := setRefundOpen(kv, key, false); err != nil {
-				logf("teya: refund record not closed: %v", err) // harmless: asked again under the same key
+				last = r.ID
 			}
 		}
 		if fail != "" {
@@ -165,8 +170,10 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 			}
 			return "", fail
 		}
+		sent = true
 		done++
 	}
+	mark(refundDone)
 	if last == "" {
 		last = "refund-" + maskRef(legs[0].ref)
 	}

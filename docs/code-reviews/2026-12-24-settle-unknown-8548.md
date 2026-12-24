@@ -1,40 +1,46 @@
 # Review: plugin 0.4.4, an unanswered payment or refund is never called declined (ut-docs#8548)
 
-Date: 2026-12-24. **Independent review: pending.** Stacked on #6 (0.4.3); merge #6 first.
-Tested only against the in-repo fake, which follows Teya's public documentation. No sandbox, no card machine.
+Date: 2026-12-24. First independent review: changes asked for, all answered below. **Second review: pending.**
+Stacked on #6 (0.4.3); merge #6 first. Tested only against the in-repo fake, which follows Teya's public documentation.
+No sandbox, no card machine.
 
-## What was wrong
+## What was wrong before 0.4.4
 
-1. Refund: Teya answered PENDING (or the answer was lost), the repeat was refused (rate limit, no token), and the
-   plugin said "declined". Core then allows another refund with a new key: the customer could be refunded twice.
-2. Sale: the same with a start whose answer was lost. The till said "nothing charged" while a request could be on
-   the machine.
+1. Refund: Teya answered PENDING (or the answer was lost), the repeat was refused, and the plugin said "declined". Core
+   then allows another refund with a new key: the customer could be refunded twice.
+2. Sale: the same with a start whose answer was lost.
 3. A 409 "this key is already used" was shown as "machine busy".
-4. The pairing code could stay on the screen for 10 minutes; Teya's page gives it 300 seconds.
+4. The pairing code could stay on the screen for 10 minutes; Teya gives it 300 seconds.
 
-## What changed
+## What the first review found, and the answer
 
-- `settle.go`: open refund record (written before the call), lookup by our own reference, read-only `status` answer.
-- `authorize.go`, `refund.go`, `broker.go`: a refusal counts only when nothing was sent before it.
-- `manifest.json`: `ttl_s` 300, `merchant_reference` in the `payment_list` query, version 0.4.4.
-- The fake: `expires_in`, the reference filter, 409 for a reused key with another body, refusals by the relay.
+| Finding | Answer |
+|---|---|
+| B1: 9 query names, the cloud allows 8, the whole provider engine would stop | `sort` removed (nothing sends it). `validate.sh` checks the cloud's limits, with its own test in CI |
+| H1: a refund over two card payments could be paid twice | One record for the whole refund, written before the first call and kept as `done` |
+| M1: the record failed in the unsafe direction | No shared key: each refund has its own. Full: refused, nothing sent. Unreadable: `outcome_unknown`, nothing sent, nothing overwritten |
+| M2: Pay again after a lost start | Searches by our reference first; starts with the same key only when nothing is found |
+| Low: sale record overflow | Unsettled sales are never pushed out; full = refused, nothing sent |
+| Low: exact reference, a paid one wins | Tests added; both mutations now fail the suite |
+| Low: HUF | Refused for sales, refunds, display and tabs |
 
 ## Risks to look at
 
-- **A refund can stay "unknown" for long.** If Teya refuses every repeat (for example 403 after a lost answer), the
-  plugin never says "declined" again for that key. A person must check with Teya. This is chosen: the other side is a
-  second refund.
-- The open refund record keeps the newest 64. A till with more open refunds forgets the oldest, and a later refusal
-  of that one would count as a decline again.
-- A refund left open by 0.4.3 or older has no record. For that refund the old behaviour remains.
-- Two refunds running at the same moment on one till share one record (read, change, write). A lost write could drop
-  an open mark. Core's own journal still holds the refund while it runs.
-- `refund_not_sent` is a new code. The till has no own text for it and shows its general refund text.
-- The lookup needs the cloud's approved descriptor to allow `merchant_reference`. Before that it is refused and the
-  payment stays unknown; it never becomes a decline.
-- The `connect` block changed, so the cloud asks staff to review the new version before it serves it.
-- `payment.teya.status` is answered but not declared in the manifest, so no till calls it.
+- **A refund can stay "unknown" for long.** If Teya refuses every repeat, the plugin never says "declined" for that refund.
+  A person must check with Teya. This is chosen: the other side is a second refund.
+- **Teya does not document how long it keeps a refund's Idempotency-Key.** If an unknown refund is asked again after Teya
+  forgot the key, Teya could make a second refund. The plugin cannot see this. Question for Teya.
+- A refund has 8 possible places of 512. Open refunds never free a place, finished ones after 14 days. A shop with very many
+  refunds in 14 days can meet `refund_not_sent`: nothing is sent and the till shows its general refund text.
+- After 14 days a finished refund may be forgotten. If the till still asks for it then, a refusal counts as a decline.
+- The host store has no compare-and-set. Two different refunds that take the same free place at the same moment both look
+  again after 100 ms and one moves on. If the host needs more than 100 ms between reading and writing, one mark can be lost.
+- The sale records are still one key: two sales starting at the same moment can lose one record. The Idempotency-Key
+  still prevents a second request; only a refusal after that could be read wrongly.
+- The search needs the cloud's served descriptor to allow `merchant_reference` (ut-cloud seed). Before that it is refused,
+  and the payment stays unknown.
+- `payment.teya.status` is answered but not declared here. The hook for the core contract is a separate pull request.
 
 ## Tests
 
-`settle_test.go`, written first and seen failing, plus the existing suite.
+Written first and seen failing (`settle_test.go`, `scripts/validate.test.sh`), plus the existing suite.

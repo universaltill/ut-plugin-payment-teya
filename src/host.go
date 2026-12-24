@@ -15,6 +15,8 @@ import (
 // when a NEW key would be the 1,025th): callers log it, never ignore it.
 type kvStore interface {
 	get(k string) string
+	// read tells "no such key" ("", nil) from "could not read" (an error).
+	read(k string) (string, error)
 	put(k string, v []byte) error
 }
 
@@ -44,7 +46,7 @@ func readGrow(call func(dst []byte) int32) (string, int32) {
 			return "", n
 		}
 		if int(n) > len(buf) {
-			return "", -1
+			return "", -3 // it grew between the reads: a failed read, never "no such key" (-1)
 		}
 	}
 	return string(buf[:n]), n
@@ -119,4 +121,11 @@ func scrubRefs(s string) string {
 		}
 	}
 	return s
+}
+
+// unsupportedCurrency: Teya counts HUF in whole forints in a payment, but in
+// 1/100 in a refund of that payment (spec, read 2026-12-24). The till has one
+// rule for both, so one of the two would be wrong by a factor of 100.
+func unsupportedCurrency(code string) bool {
+	return strings.EqualFold(strings.TrimSpace(code), "HUF")
 }

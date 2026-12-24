@@ -7,9 +7,8 @@ package main
 //     refusal proves nothing: the outcome stays unknown.
 //   - A sale whose request id we never got is looked for by our own
 //     merchant_reference (GET /poslink/v2/payment-requests, exact match).
-//   - A refund is recorded as open BEFORE it is sent and stays open until Teya
-//     said SUCCESS or FAILURE. Teya has no call to read a refund: the same key
-//     and body is the only safe question.
+//   - Refunds: refundlog.go. Teya has no call to read a refund: the same key and
+//     body is the only safe question.
 //   - payment.teya.status reads the verdict of one authorize call and changes
 //     nothing.
 
@@ -29,6 +28,11 @@ func (c *charger) recoverRequest(ref string) (outcome, bool) {
 	if id == "" {
 		return refused(declineUnknown), false
 	}
+	return c.found(id)
+}
+
+// found records the request id and goes on with it like with our own start.
+func (c *charger) found(id string) (outcome, bool) {
 	if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix()}); err != nil {
 		logf("teya: found request not recorded: %v", err)
 	}
@@ -79,51 +83,6 @@ func (r request) merchantRef(seq int) string {
 		return idemKey("ref", r.Event, fmt.Sprint(seq), kindRefundCard)
 	}
 	return idemKey("ref", r.Event, fmt.Sprint(seq))
-}
-
-// ---- refunds that were sent and have no final word yet ----
-
-const (
-	openRefundsKey = "openrefunds" // ONE bounded key, the oldest record out first
-	maxOpenRefunds = 64
-	// declineRefundNotSent: the refund could not be recorded, so it was not sent.
-	declineRefundNotSent = "refund_not_sent"
-)
-
-// loadOpenRefunds lists the Idempotency-Keys (hashes, no payment id) of open refunds.
-func loadOpenRefunds(kv kvStore) []string {
-	var l []string
-	_ = json.Unmarshal([]byte(kv.get(openRefundsKey)), &l)
-	if len(l) == 0 {
-		return nil
-	}
-	return l
-}
-
-func refundOpen(kv kvStore, key string) bool {
-	for _, k := range loadOpenRefunds(kv) {
-		if k == key {
-			return true
-		}
-	}
-	return false
-}
-
-func setRefundOpen(kv kvStore, key string, open bool) error {
-	list := []string{}
-	for _, k := range loadOpenRefunds(kv) {
-		if k != key {
-			list = append(list, k)
-		}
-	}
-	if open {
-		list = append(list, key)
-	}
-	if len(list) > maxOpenRefunds {
-		list = list[len(list)-maxOpenRefunds:]
-	}
-	b, _ := json.Marshal(list) // never empty text: the host may refuse an empty value
-	return kv.put(openRefundsKey, b)
 }
 
 // ---- payment.teya.status ----

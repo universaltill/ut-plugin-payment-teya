@@ -54,13 +54,21 @@ func (hostStorage) put(key string, v []byte) error {
 	return nil
 }
 
-func (hostStorage) get(key string) string {
+func (h hostStorage) get(key string) string {
+	v, _ := h.read(key)
+	return v
+}
+
+func (hostStorage) read(key string) (string, error) {
 	kp, kl := ptrOf([]byte(key))
-	v, _ := readGrow(func(dst []byte) int32 {
+	v, rc := readGrow(func(dst []byte) int32 {
 		dp, dc := ptrOf(dst)
 		return storageGet(kp, kl, dp, dc)
 	})
-	return v
+	if rc < 0 && rc != -1 { // -1 = no such key; anything else is a failed read
+		return "", os.ErrInvalid
+	}
+	return v, nil
 }
 
 const brokerBuf = 64 * 1024
