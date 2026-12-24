@@ -13,12 +13,21 @@ import (
 
 // ---- sales ----
 
+// onSales runs f after each write of the sale records.
+func onSales(f func()) func(string) {
+	return func(k string) {
+		if k == attemptsKey {
+			f()
+		}
+	}
+}
+
 func TestSaleThatCannotBeRecordedIsNotSent(t *testing.T) {
 	for name, breakIt := range map[string]func(*memKV){
 		"refused":       func(k *memKV) { k.refuse = true },
 		"not kept":      func(k *memKV) { k.forget = true },
-		"overwritten":   func(k *memKV) { k.afterPut = func(string) { k.m[attemptsKey] = "[]" } },
-		"damaged after": func(k *memKV) { k.afterPut = func(string) { k.m[attemptsKey] = "{" } },
+		"overwritten":   func(k *memKV) { k.afterPut = onSales(func() { k.m[attemptsKey] = "[]" }) },
+		"damaged after": func(k *memKV) { k.afterPut = onSales(func() { k.m[attemptsKey] = "{" }) },
 	} {
 		r := newRig(t)
 		breakIt(r.kv)
@@ -49,11 +58,11 @@ func TestNewTryThatCannotBeRecordedIsNotSent(t *testing.T) {
 func TestAnotherSaleWritingAtTheSameMomentDoesNotStopThisOne(t *testing.T) {
 	r := newRig(t)
 	n := 0
-	r.kv.afterPut = func(string) {
+	r.kv.afterPut = onSales(func() {
 		if n++; n == 1 {
 			r.kv.m[attemptsKey] = `[{"e":"other","s":0,"at":` + strconv.FormatInt(r.clk.now().Unix(), 10) + `}]`
 		}
-	}
+	})
 	if o := r.pay("e", termRef, 500, "GBP"); !o.approved {
 		t.Fatalf("%+v", o)
 	}

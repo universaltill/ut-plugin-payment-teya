@@ -36,7 +36,7 @@ func TestCashierCancelWhileWaitingEndsCancelledNotDeclined(t *testing.T) {
 	r := newRig(t)
 	r.f.tapAfter, r.f.cancelWins = 0, true // nobody taps; the machine honours the cancel
 	startOnMachine(t, r, "evt-c1", 500)
-	got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c1"}))
+	got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c1"}))
 	if got != cancelRequested {
 		t.Fatalf("want %s, got %s", cancelRequested, got)
 	}
@@ -59,7 +59,7 @@ func TestCancelAfterTheCustomerPaidIsPaidNotCancelled(t *testing.T) {
 	r.clk.sleep(2 * time.Second)
 	for _, code := range []int{200, 409} { // the spec shows CANNOT_CANCEL_* as a 200 example; 409 is possible too
 		r.f.cannotCancelHTTP = code
-		got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c2"}))
+		got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c2"}))
 		if got != cancelAlreadyPaid {
 			t.Fatalf("http %d: want %s, got %s", code, cancelAlreadyPaid, got)
 		}
@@ -74,7 +74,7 @@ func TestCancelRaceTapLandsDuringCancellingStillPaid(t *testing.T) {
 	r := newRig(t)
 	r.f.tapAfter = 3 * time.Second // the tap lands after our PATCH
 	startOnMachine(t, r, "evt-c3", 500)
-	if got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c3"})); got != cancelRequested {
+	if got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c3"})); got != cancelRequested {
 		t.Fatalf("want %s, got %s", cancelRequested, got)
 	}
 	c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c3", Reader: termRef, Amount: 500, Currency: "GBP"}}
@@ -88,7 +88,7 @@ func TestCancelNeverGuessesADeclineWhenTheAnswerIsLost(t *testing.T) {
 	r.f.tapAfter = 0
 	startOnMachine(t, r, "evt-c4", 500)
 	r.b.down = true // the broker is unreachable: no cancel, no status
-	if got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c4"})); got != cancelQueued {
+	if got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c4"})); got != cancelQueued {
 		t.Fatalf("want %s, got %s", cancelQueued, got)
 	}
 	c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c4", Reader: termRef, Amount: 500, Currency: "GBP"}}
@@ -101,7 +101,7 @@ func TestCancelBeforeTheRequestExistsIsPickedUpByTheStart(t *testing.T) {
 	r := newRig(t)
 	r.f.tapAfter, r.f.cancelWins = 0, true
 	// The cashier's Cancel arrives first: no attempt yet.
-	if got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c5"})); got != cancelNothing {
+	if got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c5"})); got != cancelNothing {
 		t.Fatalf("want %s, got %s", cancelNothing, got)
 	}
 	if contains(r.b.log, opPaymentCancel) {
@@ -131,7 +131,7 @@ func TestCancelHookAnswersNoProviderIdsAndLogsNothing(t *testing.T) {
 	var logs []string
 	logHook = func(m string) { logs = append(logs, m) }
 	defer func() { logHook = nil }()
-	raw := cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c7"})
+	raw := cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c7"})
 	if strings.Contains(string(raw), "pr_") || strings.Contains(strings.Join(logs, "|"), "pr_") {
 		t.Fatalf("a Teya id leaked: %s %v", raw, logs)
 	}
@@ -160,7 +160,7 @@ func TestCancelOfTheFirstTryDoesNotCancelTheRetryOfTheSameSale(t *testing.T) {
 	r := newRig(t)
 	r.f.tapAfter, r.f.cancelWins = 0, true
 	startOnMachine(t, r, "evt-c9", 500)
-	if got := cancelOutcome(t, cancelAnswer(r.b, r.kv, eventPayload{AuthorizeRequestID: "evt-c9"})); got != cancelRequested {
+	if got := cancelOutcome(t, cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "evt-c9"})); got != cancelRequested {
 		t.Fatalf("want %s, got %s", cancelRequested, got)
 	}
 	first := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "evt-c9", Reader: termRef, Amount: 500, Currency: "GBP"}}

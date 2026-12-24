@@ -33,6 +33,9 @@ const (
 	// at once (review P1).
 	relayCallMax = 15 * time.Second
 	gateLimit    = 29 * time.Second
+	// recancelWait: how long Pay again waits for the end of an old request that
+	// it asked to cancel once more.
+	recancelWait = 30 * time.Second
 	// A declared wait below this is treated as the 30 s till.
 	minDeclaredWait = 60 * time.Second
 
@@ -223,6 +226,9 @@ type attempt struct {
 	Paid bool `json:"p,omitempty"`
 	// Kind is the request's kind ("" = a sale): it is part of our reference.
 	Kind string `json:"k,omitempty"`
+	// Cancel: the wait ran out and we asked Teya to cancel. The answer may have
+	// been lost, so Pay again asks once more while the request still waits.
+	Cancel bool `json:"x,omitempty"`
 	// Over: what a later sale's look at Teya found (lookup.go); the till was NOT told.
 	Over string `json:"o,omitempty"`
 }
@@ -541,6 +547,13 @@ func (c *charger) settle() outcome {
 				return c.ended(id, failedCode(s.Reason, cancelAsked(c.kv, r.Event), true))
 			case s.Status == stCancelled:
 				return c.ended(id, cancelledCode(s.Reason, cancelAsked(c.kv, r.Event), true))
+			case a.Cancel || cancelAsked(c.kv, r.Event):
+				// The cashier was told that this payment did not come. It must not
+				// be taken later: cancel it (again) and read what happened.
+				if c.canCall() {
+					_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
+				}
+				return c.finish(id, cancelAsked(c.kv, r.Event), min(c.plan().hard, c.elapsed()+recancelWait))
 			}
 		}
 	}
@@ -672,8 +685,19 @@ func (c *charger) follow(id string) outcome {
 	}
 	// Out of time: ask for a cancel (only a request), then read what happened.
 	if !cancelSent && c.canCall() {
+		if a, ok := findAttempt(c.kv, c.req.Event); ok && a.ID == id {
+			a.Cancel = true
+			if err := putAttempt(c.kv, a); err != nil {
+				logf("teya: cancel not recorded: %v", err)
+			}
+		}
 		_, _ = call(c.b, opPaymentCancel, map[string]string{"id": id})
 	}
+	return c.finish(id, byCashier, plan.hard)
+}
+
+// finish reads the end of a request we asked to cancel, until hard.
+func (c *charger) finish(id string, byCashier bool, hard time.Duration) outcome {
 	for {
 		if !c.canCall() {
 			return refused(declineUnknown) // pending: a read could outlive the gate
@@ -690,7 +714,7 @@ func (c *charger) follow(id string) outcome {
 				return c.ended(id, cancelledCode(s.Reason, byCashier, true))
 			}
 		}
-		if c.elapsed() >= plan.hard {
+		if c.elapsed() >= hard {
 			return refused(declineUnknown) // pending, never declined by guess
 		}
 		c.clk.sleep(pollInterval)

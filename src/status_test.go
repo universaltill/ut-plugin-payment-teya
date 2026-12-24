@@ -91,8 +91,8 @@ func TestStatusVerdicts(t *testing.T) {
 		if c.outcome == "approved" && (m["transaction_ref"] != "gw_pr_1" || m["amount"] != float64(500)) {
 			t.Errorf("approved needs the refund reference and the asked amount: %v", m)
 		}
-		if r.kv.puts != before || len(r.f.reqs) != 1 || contains(r.b.log, opPaymentStart) || contains(r.b.log, opPaymentCancel) {
-			t.Errorf("%s: status must change nothing: puts %d>%d log %v", c.status, before, r.kv.puts, r.b.log)
+		if (c.outcome == "pending" && r.kv.puts != before) || len(r.f.reqs) != 1 || contains(r.b.log, opPaymentStart) || contains(r.b.log, opPaymentCancel) {
+			t.Errorf("%s: status must change nothing at Teya, and here only close an ended try: puts %d>%d log %v", c.status, before, r.kv.puts, r.b.log)
 		}
 	}
 }
@@ -326,8 +326,95 @@ func TestProgressNoteIsWrittenSparingly(t *testing.T) {
 
 func TestStorageRefusingTheNoteNeverStopsAPayment(t *testing.T) {
 	r := newRig(t)
-	r.kv.refuse = true
+	r.kv.refuseK = progressKey
 	if o := r.pay("e", termRef, 500, "GBP"); !o.approved {
 		t.Fatalf("%+v", o)
+	}
+}
+
+// ---- after the verdict (second review M7, M8) ----
+
+func TestPayAfterStatusSaidItEndedIsANewPayment(t *testing.T) {
+	for _, st := range []string{"CANCELLED", "FAILED"} {
+		r := newRig(t)
+		r.have("e", st, "CANCELLED_BY_USER", 500)
+		r.f.seq = 1 // pr_1 is taken
+		if m := r.status("e", 500, 0); m["outcome"] != "cancelled" {
+			t.Fatalf("setup: %v", m)
+		}
+		if o := r.pay("e", termRef, 500, "GBP"); !o.approved || o.ref == "gw_pr_1" || len(r.f.reqs) != 2 {
+			t.Errorf("%s: the till was told, the next Pay is a new payment: %+v requests=%d", st, o, len(r.f.reqs))
+		}
+		if m := r.status("e", 500, 0); m["outcome"] != "approved" {
+			t.Errorf("%s: status is about the new try now: %v", st, m)
+		}
+	}
+}
+
+func TestStatusNeverClosesANewerTry(t *testing.T) {
+	r := newRig(t)
+	r.have("e", "CANCELLED", "CANCELLED_BY_USER", 500)
+	hb := &hookBroker{fakeBroker: r.b, before: func(string) { // Pay starts a new try meanwhile
+		_ = putAttempt(r.kv, attempt{Event: "e", Seq: 1, ID: "pr_new"})
+	}}
+	_ = statusAnswer(hb, r.clk, r.kv, ask("e", 500, 0))
+	if a, _ := findAttempt(r.kv, "e"); a.Seq != 1 || a.Done {
+		t.Fatalf("the newer try was closed: %+v", a)
+	}
+}
+
+func TestStatusPaidIsRemembered(t *testing.T) {
+	r := newRig(t)
+	r.have("e", "SUCCESSFUL", "", 500)
+	_ = r.status("e", 500, 0)
+	if a, _ := findAttempt(r.kv, "e"); !a.Paid || a.open() {
+		t.Fatalf("the till was told it is paid: %+v", a)
+	}
+}
+
+func TestPayAgainSendsALostCancelAgain(t *testing.T) {
+	r := newRig(t)
+	r.f.tapAfter, r.f.cancelWins = 0, true
+	r.b.refusals = map[string][]string{opPaymentCancel: {"offline"}} // the cancel at the end of the wait is lost
+	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
+		t.Fatalf("setup: %+v", o)
+	}
+	start := r.clk.now()
+	if o := r.payLong("e"); o.reason != declineTimeout || len(r.f.reqs) != 1 {
+		t.Fatalf("want the old request cancelled, got %+v", o)
+	}
+	if d := r.clk.now().Sub(start); d > 35*time.Second {
+		t.Fatalf("the cashier waited %v for a cancel", d)
+	}
+	r.f.tapAfter = time.Second
+	if o := r.payLong("e"); !o.approved || len(r.f.reqs) != 2 {
+		t.Fatalf("then a new payment: %+v", o)
+	}
+}
+
+func TestPayAgainWithACancelThatNeverEndsIsUnknownSoon(t *testing.T) {
+	r := newRig(t)
+	r.f.tapAfter = 0
+	_ = r.pay("e", termRef, 500, "GBP")
+	start := r.clk.now()
+	if o := r.payLong("e"); o.reason != declineUnknown || len(r.f.reqs) != 1 {
+		t.Fatalf("%+v", o)
+	}
+	if d := r.clk.now().Sub(start); d > 35*time.Second {
+		t.Fatalf("waited %v", d)
+	}
+}
+
+// New sale: the till asks .cancel for a payment whose start answer was lost.
+func TestCancelFindsALostStartWhenNoAuthorizeRuns(t *testing.T) {
+	r := newRig(t)
+	r.f.tapAfter, r.f.cancelWins = 0, true
+	r.b.refusals = map[string][]string{opPaymentStart: {"", "offline"}}
+	r.b.lose = opPaymentStart
+	_ = r.pay("e", termRef, 500, "GBP")
+	var m map[string]string
+	_ = json.Unmarshal(cancelAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: "e"}), &m)
+	if m["outcome"] != cancelRequested || !contains(r.b.log, opPaymentCancel) {
+		t.Fatalf("got %v log %v", m, r.b.log)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
-	"time"
 )
 
 // Settling what we are not sure about (ut-docs#8548). Two rules: an answer that

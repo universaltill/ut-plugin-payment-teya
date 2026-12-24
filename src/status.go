@@ -1,8 +1,9 @@
 package main
 
 // payment.teya.status: what happened to one payment (ut-docs#6577,
-// payment-provider-contract.md section A, Proposed). Read-only: it never
-// starts or cancels a request and writes nothing, not even to plugin storage.
+// payment-provider-contract.md section A, Proposed). Read-only at Teya:
+// it never starts or cancels a request. The only thing it writes is that the
+// till now knows the end of a try; a look during the authorize writes nothing.
 //
 // The till asks it in two ways with the SAME payload:
 //
@@ -125,6 +126,21 @@ func statusAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
 	if id == "" {
 		return pending("")
 	}
+	// told closes the try this answer is about, unless a newer one was started.
+	told := func(set func(*attempt)) {
+		if now, ok := findAttempt(kv, ev); !ok || now != a {
+			return
+		}
+		next := a
+		next.ID = id
+		set(&next)
+		if next == a {
+			return
+		}
+		if err := putAttempt(kv, next); err != nil {
+			logf("teya: status: end not recorded: %v", err) // the next Pay reports it once more
+		}
+	}
 	s, _ := c.status(id)
 	if s == nil {
 		return pending("")
@@ -144,6 +160,7 @@ func statusAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
 		if o.tip > 0 {
 			m["tip_amount"] = o.tip
 		}
+		told(func(a *attempt) { a.Paid = true })
 		return say(m)
 	}
 	if !known && (s.Status == stFailed || s.Status == stCancelled) {
@@ -160,6 +177,9 @@ func statusAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
 	default:
 		return pending(progressWord(s.Status))
 	}
+	// The till is told the end here: its next Pay of this sale is a new try, and
+	// must not hear the same end again.
+	told(func(a *attempt) { a.Done = true })
 	word := "declined"
 	if code == declineCancelled {
 		word = "cancelled"

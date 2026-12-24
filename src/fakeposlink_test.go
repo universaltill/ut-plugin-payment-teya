@@ -48,6 +48,7 @@ type memKV struct {
 	refuse   bool
 	broken   bool // every read fails (not "no such key")
 	puts     int
+	refuseK  string           // only this key is refused
 	forget   bool             // put says yes and keeps nothing
 	afterPut func(key string) // another plugin call writing in between
 	onRead   func(key string) // the same, just before a read
@@ -69,7 +70,7 @@ func (k *memKV) read(key string) (string, error) {
 	return k.m[key], nil
 }
 func (k *memKV) put(key string, v []byte) error {
-	if k.refuse {
+	if k.refuse || key == k.refuseK && key != "" {
 		return fmt.Errorf("refused")
 	}
 	if len(v) > 64<<10 {
