@@ -151,8 +151,11 @@ func TestPayloadWaitIsReadAndManifestDeclaresIt(t *testing.T) {
 	}
 	for _, e := range m.Entries {
 		if e.Type == "payment" && e.Key == "teya" {
-			if e.Config["authorize_wait_seconds"] != float64(165) {
-				t.Fatalf("the payment entry must declare authorize_wait_seconds 165, got %v", e.Config["authorize_wait_seconds"])
+			// 285 s = the longest wait a shop can choose on the till (4 minutes
+			// for the customer + 45 s to cancel and read the result). The till
+			// never gives more than the entry declares.
+			if e.Config["authorize_wait_seconds"] != float64(285) {
+				t.Fatalf("the payment entry must declare authorize_wait_seconds 285, got %v", e.Config["authorize_wait_seconds"])
 			}
 			return
 		}
@@ -330,4 +333,58 @@ func (k *refuseDoneKV) put(key string, v []byte) error {
 		return fmt.Errorf("refused")
 	}
 	return k.memKV.put(key, v)
+}
+
+// The shop chooses 2, 3 or 4 minutes for the customer on the till; the till
+// sends 165, 225 or 285 s. Whatever it sends, the customer gets all of those
+// minutes, then ONE cancel, and the answer leaves before the till's deadline.
+func TestEveryWaitTheTillCanGrantKeepsTheCancelMargin(t *testing.T) {
+	for _, c := range []struct {
+		wait     time.Duration
+		customer time.Duration
+	}{
+		{165 * time.Second, 2 * time.Minute},
+		{225 * time.Second, 3 * time.Minute},
+		{285 * time.Second, 4 * time.Minute},
+	} {
+		b := budgetFor(c.wait)
+		if b.poll != c.customer {
+			t.Fatalf("wait %v: the customer must get %v, got %v", c.wait, c.customer, b.poll)
+		}
+		if c.wait-b.poll != 45*time.Second {
+			t.Fatalf("wait %v: 45 s must stay for the cancel and its result, got %v", c.wait, c.wait-b.poll)
+		}
+		if b.hard <= b.poll || b.gate-b.hard < relayCallMax || c.wait-b.gate < 5*time.Second {
+			t.Fatalf("wait %v: cancel, last read and the till's deadline must not overlap, got %+v", c.wait, b)
+		}
+
+		// Nobody pays and the machine honours our cancel: reader_timeout.
+		r := newRig(t)
+		r.f.tapAfter, r.f.cancelWins = 0, true
+		o, ran := r.payWait(fmt.Sprintf("m-%d", c.wait/time.Second), 500, c.wait)
+		if o.approved || o.reason != declineTimeout {
+			t.Fatalf("wait %v: want reader_timeout, got %+v", c.wait, o)
+		}
+		if ran < c.customer || ran >= c.wait {
+			t.Fatalf("wait %v: must wait %v and answer before the deadline, ran %v", c.wait, c.customer, ran)
+		}
+
+		// The customer pays 10 s before the minutes are over: approved, no cancel sent.
+		r = newRig(t)
+		r.f.tapAfter = c.customer - 10*time.Second
+		if o, _ := r.payWait(fmt.Sprintf("p-%d", c.wait/time.Second), 500, c.wait); !o.approved {
+			t.Fatalf("wait %v: a payment inside the customer's minutes must be approved, got %+v", c.wait, o)
+		}
+		if contains(r.b.log, opPaymentCancel) {
+			t.Fatalf("wait %v: no cancel may be sent while the customer still has time", c.wait)
+		}
+
+		// The machine never ends the request: unknown, still before the deadline.
+		r = newRig(t)
+		r.f.tapAfter = 0
+		o, ran = r.payWait(fmt.Sprintf("u-%d", c.wait/time.Second), 500, c.wait)
+		if o.approved || o.reason != declineUnknown || ran >= c.wait {
+			t.Fatalf("wait %v: want unknown before the deadline, got %+v after %v", c.wait, o, ran)
+		}
+	}
 }

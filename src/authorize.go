@@ -5,9 +5,10 @@ package main
 // status, and never decline by guess. The till stops an authorize call at its
 // deadline, so: poll to the budget's poll time, then ask for a cancel (only a
 // request: `SUCCESSFUL` over `CANCELLING` is paid), re-read to its hard time.
-// The deadline is the entry's own `authorize_wait_seconds` (manifest.json),
-// which the till sends back in the payload (ut-docs#8740); a till that sends
-// none stops the call at 30 s (ut-docs#6304).
+// The deadline is what the till sends in the payload (ut-docs#8740): the
+// entry's own `authorize_wait_seconds` (manifest.json, 285 s), or less when
+// the shop chose a shorter wait on the till (165 s or 225 s); a till that
+// sends none stops the call at 30 s (ut-docs#6304).
 
 import (
 	"encoding/json"
