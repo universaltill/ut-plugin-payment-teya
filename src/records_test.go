@@ -165,6 +165,39 @@ func TestOldSalesAreLookedUpBeforePlacesRunShort(t *testing.T) {
 	}
 }
 
+// Pay again on the old sale runs while another sale looks it up.
+func TestLookupNeverOverwritesANewerRecord(t *testing.T) {
+	r := newRig(t)
+	r.openSales(lookupFrom, "CANCELLED")
+	newer := attempt{Event: "open-0", Seq: 1, ID: "pr_newer", At: r.clk.now().Unix()}
+	hb := &hookBroker{fakeBroker: r.b, before: func(op string) {
+		if op == opPaymentStatus {
+			_ = putAttempt(r.kv, newer)
+		}
+	}}
+	c := &charger{b: hb, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "new", Wait: 285 * time.Second}}
+	c.lookupOld()
+	if len(r.b.log) == 0 {
+		t.Fatal("setup: nothing was looked up")
+	}
+	if a, _ := findAttempt(r.kv, "open-0"); a != newer {
+		t.Fatalf("the newer try was overwritten: %+v", a)
+	}
+}
+
+func TestShortTillSkipsTheLookupWhenTimeIsShort(t *testing.T) {
+	for used, looks := range map[time.Duration]bool{0: true, 3 * time.Second: true, 8 * time.Second: false} {
+		r := newRig(t)
+		r.openSales(maxOpenAttempts, "CANCELLED")
+		c := &charger{b: r.b, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "new"}}
+		r.clk.sleep(used)
+		c.lookupOld()
+		if (len(r.b.log) > 0) != looks {
+			t.Errorf("%v used: looked up = %v, want %v", used, len(r.b.log) > 0, looks)
+		}
+	}
+}
+
 func TestAYoungSaleIsNotLookedUp(t *testing.T) { // it may be running on another machine
 	r := newRig(t)
 	r.openSales(lookupFrom, "")

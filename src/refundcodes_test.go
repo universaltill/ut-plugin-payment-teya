@@ -30,11 +30,9 @@ func TestRefundCodesSayWhatTheTillMayDo(t *testing.T) {
 		{"FAILURE after PENDING", func(r *rig) { r.f.refundStatus, r.f.refundPend = "FAILURE", 2 }, "refund_denied"},
 		{"400 bad request", teya(400, "BAD_REQUEST"), "refund_denied"},
 		{"400 not allowed", teya(400, "TRANSACTION_NOT_ALLOWED"), "refund_denied"},
-		{"400 currency", teya(400, "INVALID_CURRENCY"), "refund_denied"},
 		{"401", teya(401, "UNAUTHORIZED"), "refund_denied"},
 		{"403", teya(403, "FORBIDDEN"), "refund_denied"},
 		{"404", teya(404, "TRANSACTION_NOT_FOUND"), "refund_denied"},
-		{"409 already refunded", teya(409, "CONFLICT"), "refund_denied"},
 		{"422", teya(422, "X"), "refund_denied"},
 		{"429", teya(429, "X"), "refund_denied"},
 		// nothing left the till or the cloud
@@ -51,7 +49,9 @@ func TestRefundCodesSayWhatTheTillMayDo(t *testing.T) {
 		{"over the ceiling", relay("binding_mismatch"), "invalid_refund_amount"},
 		// any doubt
 		{"400 UNKNOWN", teya(400, "UNKNOWN"), "outcome_unknown"},
-		{"400 with no code", teya(400, "-"), "outcome_unknown"}, // could be UNKNOWN
+		{"400 with a code we do not know", teya(400, "SOMETHING_NEW"), "outcome_unknown"},
+		{"409 conflict", teya(409, "CONFLICT"), "outcome_unknown"}, // "already refunded": maybe by us
+		{"400 with no code", teya(400, "-"), "outcome_unknown"},    // could be UNKNOWN
 		{"409 in progress", teya(409, "REQUEST_IN_PROGRESS"), "outcome_unknown"},
 		{"400 key reused", teya(400, "IDEMPOTENCY_KEY_REUSED"), "outcome_unknown"},
 		{"409 key reused", teya(409, "IDEMPOTENCY_KEY_REUSED"), "outcome_unknown"},

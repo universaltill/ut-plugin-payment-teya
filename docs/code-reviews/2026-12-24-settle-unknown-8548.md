@@ -36,6 +36,15 @@ No sandbox, no card machine.
 | L3: refund places ran out at about 300 in 14 days | Up to 200 refunds share a place. Test: 5,000 open refunds, none refused or forgotten |
 | L4: no test for a FAILURE of a later part | Added. Also: with an earlier call, a FAILURE of the first of several parts is unknown |
 
+## What the third review found, and the answer
+
+| Finding | Answer |
+|---|---|
+| M9: a lookup could overwrite a newer try of that sale | The record is read again before the write; if it changed, nothing is written |
+| M10: a first 409 CONFLICT was called refused | Every 409 is unknown: Teya names "already refunded" as a reason |
+| L5: an unlisted 400 code was called refused | Only the documented refusals count, the rest is unknown |
+| L6: a lookup could use up the time of a 30 s till | It runs only when 10 s and a whole payment start still fit |
+
 ## Refund codes for the till's fixed list
 
 The till will count a refund as refused only for reasons on a fixed list (`payment-provider-contract.md`, universal-till#3128).
@@ -43,9 +52,9 @@ The till will count a refund as refused only for reasons on a fixed list (`payme
 
 | Sent | When |
 |---|---|
-| `refund_denied` | Teya's final FAILURE; 400 with a code, 401, 403, 404, 409 CONFLICT, 422, 429 |
+| `refund_denied` | Teya's final FAILURE; 400 BAD_REQUEST or TRANSACTION_NOT_ALLOWED, 401, 403, 404, 422, 429 |
 | `refund_not_sent` | Refused by the till or the cloud relay before anything went to Teya; or it could not be recorded |
-| `outcome_unknown` | 5xx, 408, 400 UNKNOWN, 400 or 409 with no code, a reused key, a lost answer, still PENDING, a code we do not know, any refusal after an earlier send |
+| `outcome_unknown` | 5xx, 408, any other 400, every 409, a lost answer, still PENDING, a code we do not know, any refusal after an earlier send |
 | `refund_partial` | One part of a split refund went through (both tills keep it open) |
 
 `unknown_original_payment`, `too_many_original_payments`, `invalid_refund_amount` and `currency_unsupported` stay: they are on the list.

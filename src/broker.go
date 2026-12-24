@@ -286,16 +286,13 @@ func refundFail(status int, code string) []byte {
 	case status == 400 && code == "UNKNOWN":
 		// Teya: a refund with the same key may still be processing. Repeat it.
 		return []byte(`{"status":"PENDING"}`)
-	case status == 400 && code == "": // it could be UNKNOWN: we cannot read it
-		return errBody("offline")
-	case keyReused(code): // a refund under our key exists
-		return errBody("offline")
-	case status == 409 && code != "CONFLICT": // CONFLICT: already refunded, or not reversible
-		return errBody("offline")
-	case status == 400, status == 401, status == 403, status == 404, status == 409, status == 422, status == 429:
+	case status == 400 && (code == "BAD_REQUEST" || code == "TRANSACTION_NOT_ALLOWED"),
+		status == 401, status == 403, status == 404, status == 422, status == 429:
 		return errBody("refund_denied")
 	}
-	return errBody("offline") // 5xx, 408, anything else
+	// 5xx, 408, a 400 whose code is missing or not in Teya's list, and every 409:
+	// CONFLICT can mean "already refunded", and that may have been us.
+	return errBody("offline")
 }
 
 // fromRelay maps POSLink's answer to the semantic answer the flow reads.

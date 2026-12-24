@@ -12,6 +12,9 @@ const (
 	// lookupAge: a younger sale may still be running on another machine.
 	lookupAge = 10 * time.Minute
 
+	// lookupTime is what a lookup may take; a payment start must still fit after it.
+	lookupTime = 10 * time.Second
+
 	overPaid  = "paid"  // Teya: paid. Kept: the till was not told.
 	overEnded = "ended" // Teya: ended without a payment
 	overNone  = "none"  // Teya has no request with our reference
@@ -25,7 +28,7 @@ func (a attempt) open() bool { return !a.Done && !a.Clean && !a.Paid && a.Over =
 // on it before the last place is taken.
 func (c *charger) lookupOld() {
 	long := c.plan().gate > gateLimit
-	for try := 0; try < 3 && c.canCall(); try++ {
+	for try := 0; try < 3 && c.elapsed()+lookupTime+relayCallMax <= c.plan().gate; try++ {
 		n := 0
 		var old *attempt
 		for _, a := range loadAttempts(c.kv) {
@@ -51,6 +54,7 @@ func (c *charger) lookupOld() {
 
 // lookup asks Teya about a and writes down what it said.
 func (c *charger) lookup(a attempt) {
+	read := a
 	o := &charger{b: c.b, clk: c.clk, kv: c.kv, start: c.start, seq: a.Seq,
 		req: request{Event: a.Event, Kind: a.Kind, Wait: c.req.Wait}}
 	if a.ID == "" {
@@ -69,6 +73,10 @@ func (c *charger) lookup(a attempt) {
 				a.Over = overEnded
 			}
 		}
+	}
+	// Pay again may have written a newer try of that sale while we asked.
+	if now, ok := findAttempt(c.kv, a.Event); !ok || now != read {
+		return
 	}
 	if err := putAttempt(c.kv, a); err != nil {
 		logf("teya: looked up, not recorded: %v", err)
