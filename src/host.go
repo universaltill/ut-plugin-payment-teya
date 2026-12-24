@@ -65,20 +65,23 @@ type origPayment struct {
 }
 
 type eventPayload struct {
-	Amount             int64         `json:"amount"`
-	SaleID             string        `json:"sale_id"`
-	OriginalSaleID     string        `json:"original_sale_id"`
-	Currency           string        `json:"currency"`
-	Reversal           bool          `json:"reversal"`
-	AuthorizeRequestID string        `json:"authorize_request_id"`
-	TransactionRef     string        `json:"transaction_ref"`
-	ReaderID           string        `json:"reader_id"`   // ut-docs#6566: per-call reader (authorize)
-	ReaderKind         string        `json:"reader_kind"` // display only
-	Op                 string        `json:"op"`          // payment.teya.readers: "list" | "state"
-	Readers            []string      `json:"readers"`     // payment.teya.readers: refs to check
-	TipAmount          int64         `json:"tip"`         // core's tip on the terminal, minor units (absent = 0)
-	OriginalPayments   []origPayment `json:"original_payments"`
-	EventID            string        `json:"-"` // set from the event envelope
+	Amount             int64    `json:"amount"`
+	SaleID             string   `json:"sale_id"`
+	OriginalSaleID     string   `json:"original_sale_id"`
+	Currency           string   `json:"currency"`
+	Reversal           bool     `json:"reversal"`
+	AuthorizeRequestID string   `json:"authorize_request_id"`
+	TransactionRef     string   `json:"transaction_ref"`
+	ReaderID           string   `json:"reader_id"`   // ut-docs#6566: per-call reader (authorize)
+	ReaderKind         string   `json:"reader_kind"` // display only
+	Op                 string   `json:"op"`          // payment.teya.readers: "list" | "state"
+	Readers            []string `json:"readers"`     // payment.teya.readers: refs to check
+	TipAmount          int64    `json:"tip"`         // core's tip on the terminal, minor units (absent = 0)
+	// WaitSeconds: how long the till lets this authorize call run (the entry's
+	// own authorize_wait_seconds, bounded by the till). Absent = 30 s.
+	WaitSeconds      int64         `json:"authorize_wait_seconds"`
+	OriginalPayments []origPayment `json:"original_payments"`
+	EventID          string        `json:"-"` // set from the event envelope
 }
 
 type event struct {

@@ -18,6 +18,11 @@ const (
 	declineInvalidReader = "invalid_reader"
 )
 
+// reasonNotReported: the machine is listed for this shop, but Teya has no
+// field saying it is switched on. Not a failed check, and never "ready". A till
+// that does not know the word drops it.
+const reasonNotReported = "state_not_reported"
+
 var readerIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func validReaderID(id string) bool { return readerIDRe.MatchString(id) }
@@ -131,6 +136,9 @@ func readerStates(b brokerAPI, refs []string) []readerState {
 			rs.State, rs.Reason = stateReason(listErr)
 		case terms[ref]:
 			rs.State = stateOf(busy[ref])
+			if rs.State == "unknown" {
+				rs.Reason = reasonNotReported
+			}
 		}
 		out = append(out, rs)
 	}
