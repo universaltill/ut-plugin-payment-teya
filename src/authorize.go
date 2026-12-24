@@ -345,6 +345,11 @@ type charger struct {
 	seq   int // the try of this event the request in hand belongs to
 	// noSlip: do not read the card slip of a paid request (payment.teya.status).
 	noSlip bool
+	// running: this is the authorize call itself; it leaves the progress note
+	// that payment.teya.status answers the waiting panel from (status.go).
+	running bool
+	noted   string
+	notedAt time.Time
 }
 
 func (c *charger) elapsed() time.Duration { return c.clk.now().Sub(c.start) }
@@ -382,6 +387,7 @@ func (c *charger) status(id string) (*payStatus, string) {
 	if json.Unmarshal(raw, &s) != nil || s.Status == "" {
 		return nil, ""
 	}
+	c.note(progressWord(s.Status))
 	return &s, ""
 }
 
@@ -491,6 +497,14 @@ func (c *charger) settle() outcome {
 		return refused("terminal_start_failed") // a constant key would replay an old sale
 	}
 
+	if r.Kind == "" {
+		c.running = true
+		c.note("")
+		defer func() { // over: from now on payment.teya.status asks Teya
+			c.running = false
+			_ = c.kv.put(progressKey, []byte("{}"))
+		}()
+	}
 	if _, err := readAttempts(c.kv); err != nil {
 		logf("teya: nothing sent: %v", err)
 		return refused(declineUnknown) // an earlier call of this sale may be paid: we cannot see it

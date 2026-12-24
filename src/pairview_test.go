@@ -849,7 +849,7 @@ func readManifest(t *testing.T) map[string]any {
 
 func TestManifestDeclaresTheProviderSlotAndNoPairingHook(t *testing.T) {
 	m := readManifest(t)
-	if m["version"] != "0.4.4" || m["canonical_type"] != "payment" {
+	if m["version"] != "0.4.5" || m["canonical_type"] != "payment" {
 		t.Fatalf("version %v type %v", m["version"], m["canonical_type"])
 	}
 	perms := fmt.Sprint(m["permissions"])

@@ -155,7 +155,7 @@ func main() {
 	case strings.HasSuffix(ev.Type, ".cancel"):
 		_, _ = os.Stdout.Write(append(cancelAnswer(b, hostStorage{}, p), '\n'))
 		os.Exit(0)
-	case strings.HasSuffix(ev.Type, ".status"): // [U] no caller in core yet (ut-docs#6577)
+	case strings.HasSuffix(ev.Type, ".status"):
 		_, _ = os.Stdout.Write(append(statusAnswer(b, realClock{}, hostStorage{}, p), '\n'))
 		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".readers"):

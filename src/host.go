@@ -82,6 +82,7 @@ type eventPayload struct {
 	// WaitSeconds: how long the till lets this authorize call run (the entry's
 	// own authorize_wait_seconds, bounded by the till). Absent = 30 s.
 	WaitSeconds      int64         `json:"authorize_wait_seconds"`
+	Kind             string        `json:"kind"` // payment.teya.status: authorize | capture | release
 	OriginalPayments []origPayment `json:"original_payments"`
 	EventID          string        `json:"-"` // set from the event envelope
 }
