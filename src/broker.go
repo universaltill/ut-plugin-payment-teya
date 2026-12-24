@@ -369,7 +369,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 		out["status"] = str(m, "status")
 	case opPaymentList:
 		items := []map[string]any{}
-		list, _ := m["payment_requests"].([]any)
+		list, isList := m["payment_requests"].([]any)
 		for _, it := range list {
 			r, _ := it.(map[string]any)
 			if r == nil || len(items) >= maxReaders*4 {
@@ -383,6 +383,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 				"id": str(r, "payment_request_id"), "merchant_reference": str(r, "merchant_reference")})
 		}
 		out["items"] = items
+		out["empty"] = isList && len(list) == 0 // Teya listed nothing (not: nothing we could read)
 	case opTerminalsList:
 		rows := []map[string]any{}
 		list, _ := m["terminals"].([]any)

@@ -48,7 +48,9 @@ type memKV struct {
 	refuse   bool
 	broken   bool // every read fails (not "no such key")
 	puts     int
+	forget   bool             // put says yes and keeps nothing
 	afterPut func(key string) // another plugin call writing in between
+	onRead   func(key string) // the same, just before a read
 	maxKeys  int
 }
 
@@ -58,6 +60,9 @@ func (k *memKV) get(key string) string {
 	return v
 }
 func (k *memKV) read(key string) (string, error) {
+	if k.onRead != nil {
+		k.onRead(key)
+	}
 	if k.broken {
 		return "", fmt.Errorf("unreadable")
 	}
@@ -67,7 +72,13 @@ func (k *memKV) put(key string, v []byte) error {
 	if k.refuse {
 		return fmt.Errorf("refused")
 	}
+	if len(v) > 64<<10 {
+		return fmt.Errorf("value over the host's 64 KiB")
+	}
 	k.puts++
+	if k.forget {
+		return nil
+	}
 	k.m[key] = string(v)
 	if k.afterPut != nil {
 		k.afterPut(key)

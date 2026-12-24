@@ -39,7 +39,8 @@ const (
 	attemptsKey = "attempts" // ONE bounded key (host cap 1,024 keys, no delete)
 	maxAttempts = 8          // settled sales kept
 	// Sales whose end the till was not told are never pushed out by newer ones.
-	maxOpenAttempts = 64
+	maxOpenAttempts = 250
+	maxPaidAttempts = 50 // found paid by a lookup, the till not told
 	attemptKeep     = 7 * 24 * time.Hour
 	maxRefLen       = 128
 	maxMerchRef     = 100
@@ -220,11 +221,16 @@ type attempt struct {
 	Clean bool `json:"c,omitempty"`
 	// Paid: the till was told "approved". A later call of the event still asks Teya.
 	Paid bool `json:"p,omitempty"`
+	// Kind is the request's kind ("" = a sale): it is part of our reference.
+	Kind string `json:"k,omitempty"`
+	// Over: what a later sale's look at Teya found (lookup.go); the till was NOT told.
+	Over string `json:"o,omitempty"`
 }
 
 var (
 	errAttemptsUnreadable = errors.New("the sale records cannot be read")
 	errAttemptsFull       = errors.New("too many sales without an end")
+	errAttemptNotKept     = errors.New("the sale record was not kept")
 )
 
 func readAttempts(kv kvStore) ([]attempt, error) {
@@ -253,33 +259,42 @@ func findAttempt(kv kvStore, event string) (attempt, bool) {
 	return attempt{}, false
 }
 
-// putAttempt records a. It keeps the newest maxAttempts settled sales and every
-// unsettled one (younger than attemptKeep); it never overwrites what it cannot
-// read and never forgets an unsettled sale to make room.
+// putAttempt records a. It keeps the newest maxAttempts settled sales, the newest
+// maxPaidAttempts that a lookup found paid, and every open one (younger than
+// attemptKeep). It never overwrites what it cannot read and never forgets an
+// open sale to make room (lookup.go makes room).
 func putAttempt(kv kvStore, a attempt) error {
 	old, err := readAttempts(kv)
 	if err != nil {
 		return err
 	}
-	settled, open := 0, 0
+	settled, open, paid, known := 0, 0, 0, false
 	keep := []attempt{a}
 	for i := len(old) - 1; i >= 0; i-- { // newest first
 		o := old[i]
 		switch {
 		case o.Event == a.Event:
+			known = true
 			continue
-		case o.Done || o.Clean || o.Paid:
+		case time.Duration(a.At-o.At)*time.Second > attemptKeep && (o.open() || o.Over == overPaid):
+			logf("teya: a sale of unknown outcome was never settled in %d days, no longer kept (%s)", int(attemptKeep.Hours()/24), maskRef(o.ID))
+			continue
+		case o.open():
+			open++
+		case o.Over == overPaid && !o.Paid:
+			if paid++; paid > maxPaidAttempts {
+				logf("teya: a paid sale the till was not told about is no longer kept (%s)", maskRef(o.ID))
+				continue
+			}
+		default:
 			if settled++; settled >= maxAttempts {
 				continue
 			}
-		case time.Duration(a.At-o.At)*time.Second > attemptKeep:
-			continue
-		default:
-			if open++; open >= maxOpenAttempts {
-				return errAttemptsFull
-			}
 		}
 		keep = append(keep, o)
+	}
+	if open >= maxOpenAttempts && a.open() && !known {
+		return errAttemptsFull
 	}
 	list := make([]attempt, 0, len(keep))
 	for i := len(keep) - 1; i >= 0; i-- {
@@ -287,6 +302,20 @@ func putAttempt(kv kvStore, a attempt) error {
 	}
 	b, _ := json.Marshal(list)
 	return kv.put(attemptsKey, b)
+}
+
+// recordAttempt is putAttempt that is sure: it reads the record back, because
+// another sale may write the same key at the same moment.
+func recordAttempt(kv kvStore, a attempt) error {
+	for i := 0; i < 3; i++ {
+		if err := putAttempt(kv, a); err != nil {
+			return err
+		}
+		if now, ok := findAttempt(kv, a.Event); ok && now == a {
+			return nil
+		}
+	}
+	return errAttemptNotKept
 }
 
 // ---- the flow ----
@@ -329,7 +358,7 @@ func (c *charger) canCall() bool { return c.elapsed()+relayCallMax <= c.plan().g
 // till was told: the next call of the same event is then a new try.
 func (c *charger) ended(id, reason string) outcome {
 	if id != "" {
-		if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix(), Done: true}); err != nil {
+		if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix(), Kind: c.req.Kind, Done: true}); err != nil {
 			// The next Pay then reports this same end once more and stores it
 			// again; it never starts a second payment by itself.
 			logf("teya: ended record refused: %v", err)
@@ -437,21 +466,27 @@ func (c *charger) run() outcome {
 	return o
 }
 
-func (c *charger) settle() outcome {
-	r := c.req
+// refusal is why this call may not start a payment ("" = it may).
+func (r request) refusal() string {
 	if r.Amount <= 0 || r.Tip < 0 || r.Tip > r.Amount || (r.Kind == kindRefundCard && r.Tip != 0) {
-		return refused(declineInvalidAmt)
+		return declineInvalidAmt
 	}
 	if strings.TrimSpace(r.Currency) == "" || unsupportedCurrency(r.Currency) {
-		return refused(declineCurrency)
+		return declineCurrency
 	}
 	if r.Reader == "" {
-		return refused(declineNoReader) // no setting to fall back to
+		return declineNoReader // no setting to fall back to
 	}
 	if _, ok := teyaTerminal(r.Reader); !ok {
-		return refused(declineInvalidReader) // not a machine id this plugin listed
+		return declineInvalidReader // not a machine id this plugin listed
 	}
+	return ""
+}
 
+// settle looks at an earlier try of this sale BEFORE it checks the reader and
+// the amount of this call: such a refusal says nothing about the earlier try.
+func (c *charger) settle() outcome {
+	r := c.req
 	if r.Event == "" {
 		return refused("terminal_start_failed") // a constant key would replay an old sale
 	}
@@ -482,6 +517,8 @@ func (c *charger) settle() outcome {
 			switch {
 			case s == nil:
 				return refused(declineUnknown) // no answer is never a decline
+			case r.Amount <= 0:
+				return refused(declineUnknown) // nothing to compare the payment with
 			case s.Status == stSuccessful:
 				return c.paid(s)
 			case s.Status == stFailed:
@@ -514,21 +551,30 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 	// a refusal is not proof that nothing was started.
 	maybeSent := had && prior.Seq == seq && prior.ID == "" && !prior.Clean
 	ref := r.merchantRef(seq)
-	if maybeSent {
+	notSent := func(why string) (outcome, bool) { // by THIS call
+		if maybeSent {
+			why = declineUnknown
+		}
+		return refused(why), false
+	}
+	if maybeSent && r.Amount > 0 {
 		// Search before starting: the request may be on the machine or paid.
-		if id := c.findRequest(ref); id != "" {
+		if id, _ := c.findRequest(ref); id != "" {
 			return c.found(id)
 		}
 	}
-	switch err := putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix()}); {
-	case errors.Is(err, errAttemptsFull):
+	if why := r.refusal(); why != "" {
+		return notSent(why)
+	}
+	c.lookupOld()
+	if !c.canCall() {
+		return notSent("terminal_start_failed") // no time for a whole call: never start one
+	}
+	if err := recordAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix(), Kind: r.Kind}); err != nil {
+		// Never send what is not written down: an older record of this sale
+		// would speak for the new request, and a lost answer would be forgotten.
 		logf("teya: nothing sent: %v", err)
-		return refused("terminal_start_failed"), false
-	case err != nil:
-		// Not fatal: the key is deterministic, so a retry replays the same
-		// request. But without a record a refusal is no proof (see below).
-		logf("teya: attempt record refused: %v", err)
-		maybeSent = true
+		return notSent("terminal_start_failed")
 	}
 	body := map[string]any{
 		"idempotency_key":    idemKey(r.Event, strconv.Itoa(seq)),
@@ -542,9 +588,6 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 	if r.Kind == kindRefundCard { // its own keys: never the replay of a sale
 		op = opRefundCard
 		body["idempotency_key"] = idemKey(r.Event, strconv.Itoa(seq), kindRefundCard)
-	}
-	if !c.canCall() {
-		return refused(declineUnknown), false // no time for a whole call: never start one
 	}
 	raw, ok := call(c.b, op, body)
 	if !ok || isLostReply(raw) {
@@ -567,7 +610,7 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 			return c.recoverRequest(ref)
 		}
 		if reason != declineUnknown { // refused before anything was created
-			_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix(), Clean: true})
+			_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, At: c.clk.now().Unix(), Kind: r.Kind, Clean: true})
 		}
 		return refused(reason), false
 	}
@@ -577,7 +620,7 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 	if json.Unmarshal(raw, &created) != nil || created.ID == "" {
 		return c.recoverRequest(ref) // accepted, but the answer has no id
 	}
-	_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, ID: created.ID, At: c.clk.now().Unix()})
+	_ = putAttempt(c.kv, attempt{Event: r.Event, Seq: seq, ID: created.ID, At: c.clk.now().Unix(), Kind: r.Kind})
 	return outcome{ref: created.ID}, true
 }
 

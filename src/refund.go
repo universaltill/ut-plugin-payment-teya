@@ -103,7 +103,7 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 	if unsupportedCurrency(p.Currency) {
 		return "", declineCurrency
 	}
-	slot, sent, err := claimRefund(kv, clk, ev.ID)
+	slot, before, err := claimRefund(kv, clk, ev.ID)
 	if err != nil {
 		logf("teya: refund not sent: %v", err)
 		if errors.Is(err, errRefundUnreadable) {
@@ -111,8 +111,12 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 		}
 		return "", declineRefundNotSent
 	}
+	if before == refundFailed {
+		return "", declineRefundDenied // Teya's final word on this refund: not asked again
+	}
+	sent := before != "" // a call of this refund may have reached Teya
 	mark := func(state string) {
-		if err := putRefund(kv, clk, slot, refundHash(ev.ID), state); err != nil {
+		if ok, err := putRefund(kv, clk, slot, refundHash(ev.ID), state); err != nil || !ok {
 			logf("teya: refund record not updated: %v", err) // it stays open: the safe side
 		}
 	}
@@ -153,9 +157,12 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
 			// PENDING; never the payment words.
 			case r.Status == "FAILURE":
-				fail = declineRefundDenied
-				if done == 0 { // the first part failed: no other part was ever sent
-					mark(refundDone)
+				switch fail = declineRefundDenied; {
+				case done > 0: // refund_partial below; the record stays open
+				case before != "" && len(legs) > 1:
+					fail = declineUnknown // an earlier call may have refunded a later part
+				default: // no other part was ever sent
+					mark(refundFailed)
 				}
 			case r.Status != "SUCCESS": // PENDING or unclear: money may move
 				fail = declineUnknown

@@ -53,6 +53,7 @@ func TestRefundCodesSayWhatTheTillMayDo(t *testing.T) {
 		{"400 UNKNOWN", teya(400, "UNKNOWN"), "outcome_unknown"},
 		{"400 with no code", teya(400, "-"), "outcome_unknown"}, // could be UNKNOWN
 		{"409 in progress", teya(409, "REQUEST_IN_PROGRESS"), "outcome_unknown"},
+		{"400 key reused", teya(400, "IDEMPOTENCY_KEY_REUSED"), "outcome_unknown"},
 		{"409 key reused", teya(409, "IDEMPOTENCY_KEY_REUSED"), "outcome_unknown"},
 		{"409 with no code", teya(409, "-"), "outcome_unknown"},
 		{"408", teya(408, "X"), "outcome_unknown"},

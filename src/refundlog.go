@@ -8,11 +8,12 @@ package main
 // covers the WHOLE refund (every card payment it is split over), and is kept,
 // marked done, after the refund is finished.
 //
-// Every refund has its own storage key. The host allows 1,024 keys a plugin and
-// has no delete, so the keys are a fixed set of refundSlots places; a refund may
-// use refundProbes of them, picked by its hash. A place is used again only when
-// its refund was never sent, or was finished refundKeep ago. No free place, or
-// one that cannot be read: nothing is sent.
+// The host allows 1,024 storage keys a plugin and has no delete, so the records
+// live in a fixed set of refundSlots places. A refund may use refundProbes of
+// them, picked by its hash, and takes the emptiest: mostly a place of its own.
+// A busy shop's refunds share places, up to refundsPerSlot each. A record goes
+// only when its refund was never sent, or was finished refundKeep ago. No room,
+// or a place that cannot be read: nothing is sent.
 
 import (
 	"encoding/json"
@@ -25,14 +26,17 @@ import (
 const (
 	refundSlots  = 512
 	refundProbes = 8
-	refundKeep   = 14 * 24 * time.Hour
+	// refundsPerSlot keeps a place far below the host's 64 KiB a value.
+	refundsPerSlot = 200
+	refundKeep     = 14 * 24 * time.Hour
 	// refundSettle: how long after writing its mark a refund looks again that no
 	// other refund took the same place at the same moment.
 	refundSettle = 100 * time.Millisecond
 
-	refundOpen  = "open"  // sent, or about to be: may be at Teya
-	refundDone  = "done"  // Teya gave the last word on every part that was sent
-	refundClean = "clean" // refused before anything was sent
+	refundOpen   = "open"   // sent, or about to be: may be at Teya
+	refundDone   = "done"   // Teya gave the last word on every part that was sent
+	refundFailed = "failed" // Teya's final FAILURE, and no part was ever refunded
+	refundClean  = "clean"  // refused before anything was sent
 
 	// declineRefundNotSent: nothing was sent (refused before it left, or not recorded).
 	declineRefundNotSent = "refund_not_sent"
@@ -63,55 +67,109 @@ func refundSlotsOf(hash string) []string {
 	return out
 }
 
-func putRefund(kv kvStore, clk clock, slot, hash, state string) error {
-	b, _ := json.Marshal(refundRec{Hash: hash, State: state, At: clk.now().Unix()})
-	return kv.put(slot, b)
+// kept: the record still matters (its refund may be at Teya, or was finished a
+// short time ago).
+func (rec refundRec) kept(now time.Time) bool {
+	switch rec.State {
+	case refundClean:
+		return false
+	case refundDone, refundFailed:
+		return now.Sub(time.Unix(rec.At, 0)) <= refundKeep
+	}
+	return true
 }
 
-func readRefund(kv kvStore, slot string) (refundRec, error) {
-	var rec refundRec
+func readRefunds(kv kvStore, slot string) ([]refundRec, error) {
 	v, err := kv.read(slot)
 	if err != nil {
-		return rec, errRefundUnreadable
+		return nil, errRefundUnreadable
 	}
-	if v != "" && (json.Unmarshal([]byte(v), &rec) != nil || rec.Hash == "") {
-		return rec, errRefundUnreadable
+	var l []refundRec
+	if v != "" && json.Unmarshal([]byte(v), &l) != nil {
+		return nil, errRefundUnreadable
 	}
-	return rec, nil
+	for _, rec := range l {
+		if rec.Hash == "" {
+			return nil, errRefundUnreadable
+		}
+	}
+	return l, nil
 }
 
-// claimRefund marks the refund open and returns its place. sentBefore: an
-// earlier call of this refund may have reached Teya.
-func claimRefund(kv kvStore, clk clock, event string) (slot string, sentBefore bool, err error) {
+// refundIn is the state of hash in l ("" = never sent).
+func refundIn(l []refundRec, hash string) string {
+	for _, rec := range l {
+		if rec.Hash == hash && rec.State != refundClean {
+			return rec.State
+		}
+	}
+	return ""
+}
+
+// putRefund reads slot right before it writes hash's state into it, and keeps
+// the other refunds there. added=false: no room.
+func putRefund(kv kvStore, clk clock, slot, hash, state string) (added bool, err error) {
+	l, err := readRefunds(kv, slot)
+	if err != nil {
+		return false, err
+	}
+	out := make([]refundRec, 0, len(l)+1)
+	for _, rec := range l {
+		if rec.Hash != hash && rec.kept(clk.now()) {
+			out = append(out, rec)
+		}
+	}
+	if len(out) >= refundsPerSlot {
+		return false, nil
+	}
+	b, _ := json.Marshal(append(out, refundRec{Hash: hash, State: state, At: clk.now().Unix()}))
+	return true, kv.put(slot, b)
+}
+
+// claimRefund marks the refund open and returns its place. before is the state
+// an earlier call of this refund left ("" = none can have reached Teya).
+func claimRefund(kv kvStore, clk clock, event string) (slot, before string, err error) {
 	hash := refundHash(event)
-	slots := refundSlotsOf(hash)
-	recs := make([]refundRec, len(slots))
-	for i, s := range slots {
-		if recs[i], err = readRefund(kv, s); err != nil {
-			return "", false, err // it could be ours
+	for try := 0; try < refundProbes; try++ {
+		slot, least := "", refundsPerSlot
+		for _, s := range refundSlotsOf(hash) {
+			l, err := readRefunds(kv, s)
+			if err != nil {
+				return "", "", err // it could be ours
+			}
+			if state := refundIn(l, hash); state != "" {
+				return s, state, nil
+			}
+			n := 0
+			for _, rec := range l {
+				if rec.kept(clk.now()) {
+					n++
+				}
+			}
+			if n < least {
+				slot, least = s, n
+			}
 		}
-	}
-	for i, s := range slots {
-		if recs[i].Hash == hash && recs[i].State != refundClean {
-			return s, true, nil
+		if slot == "" {
+			return "", "", errRefundNoPlace
 		}
-	}
-	for i, s := range slots {
-		old := recs[i].State == refundDone && clk.now().Sub(time.Unix(recs[i].At, 0)) > refundKeep
-		if recs[i].Hash != "" && recs[i].State != refundClean && !old {
-			continue
+		if added, err := putRefund(kv, clk, slot, hash, refundOpen); err != nil {
+			return "", "", err
+		} else if !added {
+			continue // it filled up in between
 		}
-		if err := putRefund(kv, clk, s, hash, refundOpen); err != nil {
-			return "", false, err
-		}
+		// Another refund may have read the place before our write and written it
+		// after: look again.
 		clk.sleep(refundSettle)
-		if now, err := readRefund(kv, s); err != nil {
-			return "", false, err
-		} else if now.Hash == hash {
-			return s, false, nil
+		l, err := readRefunds(kv, slot)
+		if err != nil {
+			return "", "", err
+		}
+		if refundIn(l, hash) != "" {
+			return slot, "", nil
 		}
 	}
-	return "", false, errRefundNoPlace
+	return "", "", errRefundNoPlace
 }
 
 // refundKey is the Idempotency-Key of one part of a refund.

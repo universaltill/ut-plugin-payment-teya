@@ -24,7 +24,7 @@ import (
 // no answer: outcome_unknown. "Not in the list" is not proof that nothing was
 // started, so it never becomes a decline.
 func (c *charger) recoverRequest(ref string) (outcome, bool) {
-	id := c.findRequest(ref)
+	id, _ := c.findRequest(ref)
 	if id == "" {
 		return refused(declineUnknown), false
 	}
@@ -33,24 +33,30 @@ func (c *charger) recoverRequest(ref string) (outcome, bool) {
 
 // found records the request id and goes on with it like with our own start.
 func (c *charger) found(id string) (outcome, bool) {
-	if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix()}); err != nil {
+	if err := putAttempt(c.kv, attempt{Event: c.req.Event, Seq: c.seq, ID: id, At: c.clk.now().Unix(), Kind: c.req.Kind}); err != nil {
 		logf("teya: found request not recorded: %v", err)
 	}
 	return outcome{ref: id}, true
 }
 
 // findRequest is the id of the request that carries ref, "" when none is
-// known. Our reference is unique per try, so there is at most one; should Teya
-// list several, a paid one wins.
-func (c *charger) findRequest(ref string) string {
+// known. none is Teya's own no: it searched and has no such request.
+func (c *charger) findRequest(ref string) (id string, none bool) {
 	if !c.canCall() {
-		return ""
+		return "", false
 	}
 	raw, ok := call(c.b, opPaymentList, map[string]string{"merchant_reference": ref, "limit": "10"})
 	if !ok || errCode(raw) != "" {
-		return ""
+		return "", false
 	}
+	return readFound(raw, ref)
+}
+
+// readFound reads a payment_list answer. Our reference is unique per try, so
+// there is at most one; should Teya list several, a paid one wins.
+func readFound(raw []byte, ref string) (id string, none bool) {
 	var r struct {
+		Empty bool `json:"empty"`
 		Items []struct {
 			ID     string `json:"id"`
 			Ref    string `json:"merchant_reference"`
@@ -58,9 +64,8 @@ func (c *charger) findRequest(ref string) string {
 		} `json:"items"`
 	}
 	if json.Unmarshal(raw, &r) != nil {
-		return ""
+		return "", false
 	}
-	found := ""
 	for _, it := range r.Items {
 		// Checked again here: a service that ignored the filter would list the
 		// payments of other sales.
@@ -68,13 +73,13 @@ func (c *charger) findRequest(ref string) string {
 			continue
 		}
 		if it.Status == stSuccessful {
-			return it.ID
+			return it.ID, false
 		}
-		if found == "" {
-			found = it.ID
+		if id == "" {
+			id = it.ID
 		}
 	}
-	return found
+	return id, id == "" && r.Empty
 }
 
 // merchantRef is our reference of one try (one payment request).
@@ -119,7 +124,7 @@ func statusAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
 		req: request{Event: p.AuthorizeRequestID, Amount: p.Amount, Tip: p.TipAmount}}
 	id := a.ID
 	if id == "" {
-		id = c.findRequest(c.req.merchantRef(a.Seq))
+		id, _ = c.findRequest(c.req.merchantRef(a.Seq))
 	}
 	if id == "" {
 		return pending("")

@@ -203,14 +203,6 @@ func TestRetryAfterFailureUsesNewKeyAndNewRequest(t *testing.T) {
 	}
 }
 
-func TestStorageRefusalIsNotFatal(t *testing.T) {
-	r := newRig(t)
-	r.kv.refuse = true
-	if o := r.pay("e", termRef, 500, "GBP"); !o.approved {
-		t.Fatalf("a refused attempt record must not block the sale, got %+v", o)
-	}
-}
-
 func TestAttemptsStayBoundedInOneKey(t *testing.T) {
 	r := newRig(t)
 	for i := 0; i < 20; i++ {
@@ -739,8 +731,8 @@ func TestNoRelayCallIsMadeWithoutTimeForAWholeCall(t *testing.T) {
 	c := &charger{b: sb, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "e", Reader: termRef, Amount: 500, Currency: "GBP"}}
 	r.clk.sleep(20 * time.Second) // 20 s gone before the first call
 	o := c.run()
-	if o.approved || o.reason != declineUnknown {
-		t.Fatalf("want outcome_unknown, got %+v", o)
+	if o.approved || o.reason != "terminal_start_failed" { // nothing sent, nothing recorded
+		t.Fatalf("want terminal_start_failed, got %+v", o)
 	}
 	if len(r.b.log) != 0 {
 		t.Fatalf("no call may be made, got %v", r.b.log)

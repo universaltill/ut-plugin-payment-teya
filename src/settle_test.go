@@ -3,8 +3,6 @@ package main
 import (
 	"encoding/json"
 	"os"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
@@ -73,9 +71,12 @@ func TestRefundKilledMidCallIsRememberedAsOpen(t *testing.T) {
 func (r *rig) refundState(event string) string {
 	h := refundHash(event)
 	for _, k := range refundSlotsOf(h) {
-		var rec refundRec
-		if json.Unmarshal([]byte(r.kv.get(k)), &rec) == nil && rec.Hash == h {
-			return rec.State
+		var l []refundRec
+		_ = json.Unmarshal([]byte(r.kv.get(k)), &l)
+		for _, rec := range l {
+			if rec.Hash == h && rec.State != refundClean {
+				return rec.State
+			}
 		}
 	}
 	return ""
@@ -191,77 +192,6 @@ func TestRefundCleanRefusalStaysARefusal(t *testing.T) {
 	}
 	if _, why := r.refund("e"); why != "" || len(r.f.refunds) != 1 {
 		t.Fatalf("then the refund runs once, got %q refunds=%d", why, len(r.f.refunds))
-	}
-}
-
-func TestRefundFinalFailureClosesTheRecord(t *testing.T) {
-	r := newRig(t)
-	r.f.refundStatus = "FAILURE"
-	if _, why := r.refund("e"); why != declineRefundDenied {
-		t.Fatal(why)
-	}
-	if got := r.refundState("e"); got != refundDone {
-		t.Fatalf("Teya said FAILURE: that refund is over, got %q", got)
-	}
-}
-
-func TestRefundListFullRefusesInsteadOfForgetting(t *testing.T) {
-	r := newRig(t)
-	fill := func(state string, at time.Time) {
-		for _, k := range refundSlotsOf(refundHash("e")) {
-			b, _ := json.Marshal(refundRec{Hash: "of-another-refund-" + k, State: state, At: at.Unix()})
-			r.kv.m[k] = string(b)
-		}
-	}
-	old := r.clk.now().Add(-refundKeep - time.Hour)
-	for _, c := range []struct {
-		state string
-		at    time.Time
-	}{{refundOpen, r.clk.now()}, {refundOpen, old}, {refundDone, r.clk.now()}} {
-		fill(c.state, c.at)
-		if _, why := r.refund("e"); why != declineRefundNotSent || len(r.b.log) != 0 {
-			t.Fatalf("%s: no free place: refuse and send nothing, got %q", c.state, why)
-		}
-		for _, k := range refundSlotsOf(refundHash("e")) {
-			if !strings.Contains(r.kv.m[k], "of-another-refund-") {
-				t.Fatal("another refund was forgotten")
-			}
-		}
-	}
-	fill(refundDone, old) // finished long ago: its place may be used again
-	if _, why := r.refund("e"); why != "" {
-		t.Fatalf("got %q", why)
-	}
-}
-
-func TestTwoRefundsAtOnceKeepBothMarks(t *testing.T) {
-	r := newRig(t)
-	slot := refundSlotsOf(refundHash("e"))[0]
-	other, _ := json.Marshal(refundRec{Hash: "other", State: refundOpen, At: r.clk.now().Unix()})
-	r.kv.afterPut = func(k string) { // another refund took the same place at the same moment
-		if k == slot {
-			r.kv.afterPut = nil
-			r.kv.m[slot] = string(other)
-		}
-	}
-	r.b.lose = opRefund
-	if _, why := r.refund("e"); why != declineUnknown {
-		t.Fatal(why)
-	}
-	if r.kv.m[slot] != string(other) || r.refundState("e") != refundOpen {
-		t.Fatalf("both refunds must stay marked: %q / %q", r.kv.m[slot], r.refundState("e"))
-	}
-}
-
-func TestRefundRecordsFitTheHostStore(t *testing.T) {
-	seen := map[string]bool{}
-	for i := 0; i < 5000; i++ {
-		for _, k := range refundSlotsOf(refundHash(strconv.Itoa(i))) {
-			seen[k] = true
-		}
-	}
-	if len(seen) > refundSlots || refundSlots > 900 { // the host allows 1,024 keys a plugin and has no delete
-		t.Fatalf("%d keys", len(seen))
 	}
 }
 
@@ -492,11 +422,11 @@ func TestFindRequestTakesOnlyOurExactReference(t *testing.T) {
 	for _, ref := range []string{"ours-2", "our", "OURS", ""} {
 		r.f.reqs["pr_"+ref] = &fakeRequest{ID: "pr_" + ref, Terminal: termUUID, Ref: ref, Status: "SUCCESSFUL", Amount: 500, Created: r.clk.now()}
 	}
-	if id := r.finder().findRequest("ours"); id != "" {
+	if id, _ := r.finder().findRequest("ours"); id != "" {
 		t.Fatalf("took the payment of another sale: %s", id)
 	}
 	r.f.reqs["pr_x"] = &fakeRequest{ID: "pr_x", Terminal: termUUID, Ref: "ours", Status: "NEW", Created: r.clk.now()}
-	if id := r.finder().findRequest("ours"); id != "pr_x" {
+	if id, _ := r.finder().findRequest("ours"); id != "pr_x" {
 		t.Fatalf("got %q", id)
 	}
 }
@@ -508,36 +438,9 @@ func TestFindRequestAPaidOneWins(t *testing.T) {
 		for id, st := range map[string]string{"pr_1": "CANCELLED", "pr_2": "SUCCESSFUL", "pr_3": "NEW"} {
 			r.f.reqs[id] = &fakeRequest{ID: id, Terminal: termUUID, Ref: "ours", Status: st, Created: r.clk.now()}
 		}
-		if id := r.finder().findRequest("ours"); id != "pr_2" {
+		if id, _ := r.finder().findRequest("ours"); id != "pr_2" {
 			t.Fatalf("got %q, want the paid one", id)
 		}
-	}
-}
-
-func TestUnsettledSalesAreNeverPushedOut(t *testing.T) {
-	r := newRig(t)
-	at := r.clk.now().Unix()
-	_ = putAttempt(r.kv, attempt{Event: "unknown", At: at})
-	for i := 0; i < 3*maxAttempts; i++ {
-		if err := putAttempt(r.kv, attempt{Event: "over-" + strconv.Itoa(i), ID: "x", At: at, Done: true}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, ok := findAttempt(r.kv, "unknown"); !ok {
-		t.Fatal("a sale that may be paid was forgotten")
-	}
-	for i := 0; i < maxOpenAttempts; i++ {
-		_ = putAttempt(r.kv, attempt{Event: "open-" + strconv.Itoa(i), At: at})
-	}
-	if o := r.pay("new", termRef, 500, "GBP"); o.reason != "terminal_start_failed" || len(r.b.log) != 0 {
-		t.Fatalf("no place left: refuse and send nothing, got %+v", o)
-	}
-	if _, ok := findAttempt(r.kv, "unknown"); !ok {
-		t.Fatal("forgotten when full")
-	}
-	r.clk.sleep(attemptKeep + time.Hour)
-	if o := r.pay("new", termRef, 500, "GBP"); !o.approved {
-		t.Fatalf("a week later the old ones make room: %+v", o)
 	}
 }
 
@@ -550,15 +453,6 @@ func TestSaleWithAnUnreadableRecordIsNotSent(t *testing.T) {
 	r.kv.broken = true
 	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown || len(r.b.log) != 0 {
 		t.Fatalf("got %+v", o)
-	}
-}
-
-func TestUnrecordedSaleRefusedIsUnknown(t *testing.T) {
-	r := newRig(t)
-	r.kv.refuse = true
-	r.b.refusals = map[string][]string{opPaymentStart: {"rate_limited"}, opPaymentList: {"rate_limited"}}
-	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
-		t.Fatalf("the till kept no record, so it cannot say this was the first call: %+v", o)
 	}
 }
 

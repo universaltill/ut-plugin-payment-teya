@@ -24,6 +24,18 @@ No sandbox, no card machine.
 | Low: exact reference, a paid one wins | Tests added; both mutations now fail the suite |
 | Low: HUF | Refused for sales, refunds, display and tabs |
 
+## What the second review found, and the answer
+
+| Finding | Answer |
+|---|---|
+| H2: a sale was sent when its record could not be written | Written and read back first (3 tries). No record: nothing is sent |
+| M5: the reader check freed an unknown sale | The earlier try is looked at first; then a refusal of this call stays `outcome_unknown` |
+| M6: 64 unknown sales blocked Teya for up to 7 days | 250 places; from 32 on each new sale asks Teya about one old sale. Teya's answer frees the place |
+| L1: a refund place could be overwritten | It is read again right before the write |
+| L2: a final FAILURE | Own state `failed`: asked again it stays `refund_denied`, with no call |
+| L3: refund places ran out at about 300 in 14 days | Up to 200 refunds share a place. Test: 5,000 open refunds, none refused or forgotten |
+| L4: no test for a FAILURE of a later part | Added. Also: with an earlier call, a FAILURE of the first of several parts is unknown |
+
 ## Refund codes for the till's fixed list
 
 The till will count a refund as refused only for reasons on a fixed list (`payment-provider-contract.md`, universal-till#3128).
@@ -46,13 +58,15 @@ Till v0.45.0 treats only `outcome_unknown` and `refund_partial` as open, so each
   A person must check with Teya. This is chosen: the other side is a second refund.
 - **Teya does not document how long it keeps a refund's Idempotency-Key.** If an unknown refund is asked again after Teya
   forgot the key, Teya could make a second refund. The plugin cannot see this. Question for Teya.
-- A refund has 8 possible places of 512. Open refunds never free a place, finished ones after 14 days. A shop with very many
-  refunds in 14 days can meet `refund_not_sent`: nothing is sent and the till shows its general refund text.
+- If all 250 places hold unknown sales AND Teya does not answer the lookup, a new Teya sale is refused with nothing sent.
+- The lookup costs one status read (seconds) before the payment starts, only from 32 open sales on.
+- An older sale found paid is only logged and kept (50 newest); the till's own list of open payments is where a manager sees it.
+- Refunds that share a place rely on the 100 ms look below also when one is marked finished; a lost mark stays `open`, the safe side.
 - After 14 days a finished refund may be forgotten. If the till still asks for it then, a refusal counts as a decline.
 - The host store has no compare-and-set. Two different refunds that take the same free place at the same moment both look
   again after 100 ms and one moves on. If the host needs more than 100 ms between reading and writing, one mark can be lost.
-- The sale records are still one key: two sales starting at the same moment can lose one record. The Idempotency-Key
-  still prevents a second request; only a refusal after that could be read wrongly.
+- The sale records are still one key. Each start reads its record back, but another sale that read the key before and writes
+  it after that can still remove it. The Idempotency-Key still prevents a second request.
 - The search needs the cloud's served descriptor to allow `merchant_reference` (ut-cloud seed). Before that it is refused,
   and the payment stays unknown.
 - `payment.teya.status` is answered but not declared here. The hook for the core contract is a separate pull request.
