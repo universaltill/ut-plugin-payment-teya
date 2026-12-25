@@ -129,7 +129,7 @@ func cut(s string, n int) string {
 }
 
 func currency(m map[string]any) (string, bool) {
-	c := strings.ToUpper(sv(m, "currency"))
+	c := upperCode(sv(m, "currency"))
 	return c, curRe.MatchString(c) && !unsupportedCurrency(c)
 }
 

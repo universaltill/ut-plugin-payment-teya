@@ -100,7 +100,10 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 	if reason != "" {
 		return "", reason
 	}
-	if unsupportedCurrency(p.Currency) {
+	// A refund of an earlier payment carries the sale's own currency (none:
+	// Teya uses the original's). Off the list, HUF included, it is refused
+	// before any call: nothing is refunded.
+	if upperCode(p.Currency) != "" && unsupportedCurrency(p.Currency) {
 		return "", declineCurrency
 	}
 	slot, before, err := claimRefund(kv, clk, ev.ID)
@@ -128,7 +131,7 @@ func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 			"merchant_reference": shortRef("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
 			"transaction_ref":    l.ref, // the payment's gateway_payment_id
 			"amount_minor":       l.amount,
-			"currency":           p.Currency,
+			"currency":           upperCode(p.Currency),
 		}
 		raw, ok := call(b, opRefund, req)
 		for i := 1; i < refundRepeats && ok && errCode(raw) == "" && refundStatus(raw) == "PENDING"; i++ {

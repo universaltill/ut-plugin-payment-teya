@@ -124,9 +124,30 @@ func scrubRefs(s string) string {
 	return s
 }
 
-// unsupportedCurrency: Teya counts HUF in whole forints in a payment, but in
-// 1/100 in a refund of that payment (spec, read 2026-12-24). The till has one
-// rule for both, so one of the two would be wrong by a factor of 100.
+// teyaCurrencies are the only currencies this plugin sends to Teya
+// (ut-docs#8548). Source: Teya's POSLink FAQ "Do you support our currency?"
+// (docs.teya.com, saved records/teya/poslink_faq.html, read 2026-12-25): "We
+// support the currencies of the countries we operate in": EUR, GBP, CZK, HUF,
+// ISK; amounts are whole numbers in the currency's smallest unit.
+//   - EUR, GBP: the FAQ states 100 subunits. Verified.
+//   - CZK: listed, no unit of its own in the FAQ; its general ISO 4217 rule
+//     gives 2. UNVERIFIED: on the 30 Dec call's question list.
+//   - HUF: refused. Teya counts it in whole forints in a payment but in 1/100
+//     in a refund of that payment (FAQ; openapi RequestedAmount.amount). The
+//     till has one rule for both, so one would be wrong by a factor of 100.
+//   - ISK: refused. 0 decimals; this plugin sends 2-decimal amounts only.
+//     Whether Teya counts it with 0 is on the call's question list.
+//
+// The till derives a currency's decimals from its code, so the list alone
+// also guarantees 2 decimals (no shop view, no extra permission).
+var teyaCurrencies = map[string]bool{"EUR": true, "GBP": true, "CZK": true}
+
+// unsupportedCurrency is true for every code this plugin must not send. The
+// one guard of every path: sale and card-refund starts, referenced refunds,
+// the relay mapping, tabs and the customer display.
 func unsupportedCurrency(code string) bool {
-	return strings.EqualFold(strings.TrimSpace(code), "HUF")
+	return !teyaCurrencies[upperCode(code)]
 }
+
+// upperCode is a currency code as sent to Teya: trimmed, upper case.
+func upperCode(code string) string { return strings.ToUpper(strings.TrimSpace(code)) }
