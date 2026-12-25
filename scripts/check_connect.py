@@ -1,7 +1,8 @@
 """The limits of the cloud's connect parser that this manifest can break.
 
 Copied from ut-cloud pkg/manifest/connect.go (validateRelay, validatePairing and
-the key names of its structs; read 2026-12-24 at 52ccfc3ef). The parser refuses
+the key names of its structs; read 2026-12-24 at 52ccfc3ef; pairing expires_in
+added 2026-12-25 from dde07c4b8, live). The parser refuses
 unknown keys, and a block it refuses must never be released. This is a copy: the
 real check is ut-cloud's TestTeyaPluginManifestIsAtLeastAsStrictAsTheSeed with UT_TEYA_PLUGIN_MANIFEST.
 A key that a newer parser knows is added here only after that parser is live.
@@ -13,7 +14,7 @@ SEG = re.compile(r"^([A-Za-z0-9._~-]+|\{account\}|\{param:[a-z][a-z0-9_]{0,31}\}
 TOP = set("provider flow kind custody labels partner_secrets partner_params client_auth scopes pkce send_redirect_uri "
           "refresh_rotates token_life_s headers partner_headers environments token account_info validate revoke webhooks "
           "pairing call_auth relay variants adapter".split())
-PAIRING = set("kind transport start status pairing_id user_code state states terminal_id account_id expires_at ttl_s "
+PAIRING = set("kind transport start status pairing_id user_code state states terminal_id account_id expires_at expires_in ttl_s "
               "one_time_result".split())
 RELAY = set("method path query body_max idempotency_header roles binding amount currency transport account_field "
             "account_query tip body_fields body_const fallback".split())

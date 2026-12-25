@@ -122,22 +122,33 @@
       "test": {
         "mode": "test",
         "token_url": "https://id.teya.xyz/oauth/v2/oauth-token",
+        "revoke_url": "https://id.teya.xyz/oauth/v2/oauth-revoke",
         "api_base": "https://api.teya.xyz",
         "hosts": [
           "id.teya.xyz",
           "api.teya.xyz"
-        ],
-        "revoke_url": "https://id.teya.xyz/oauth/v2/oauth-revoke"
+        ]
       },
       "live": {
         "mode": "live",
         "token_url": "https://id.teya.com/oauth/v2/oauth-token",
+        "revoke_url": "https://id.teya.com/oauth/v2/oauth-revoke",
         "api_base": "https://api.teya.com",
         "hosts": [
           "id.teya.com",
           "api.teya.com"
-        ],
-        "revoke_url": "https://id.teya.com/oauth/v2/oauth-revoke"
+        ]
+      }
+    },
+    "revoke": {
+      "method": "POST",
+      "path": "/oauth/v2/oauth-revoke",
+      "auth": "none",
+      "form": {
+        "client_id": "{pair:client_id}",
+        "client_secret": "{pair:client_secret}",
+        "token": "{token}",
+        "token_type_hint": "access_token"
       }
     },
     "pairing": {
@@ -160,7 +171,7 @@
       },
       "pairing_id": "/pairing_id",
       "user_code": "/user_code",
-      "expires_at": "/expires_at",
+      "expires_in": "/expires_in",
       "state": "/status",
       "states": {
         "PAIRED": "connected",
@@ -191,9 +202,6 @@
         "currency": "/requested_amount/currency",
         "account_field": "store_id",
         "tip": "/requested_amount/tip",
-        "body_const": {
-          "/transaction_type": "SALE"
-        },
         "body_fields": [
           "/terminal_id",
           "/requested_amount/amount",
@@ -202,7 +210,10 @@
           "/transaction_type",
           "/merchant_reference",
           "/epos_instance_id"
-        ]
+        ],
+        "body_const": {
+          "/transaction_type": "SALE"
+        }
       },
       "payment_status": {
         "method": "GET",
@@ -220,7 +231,13 @@
         "roles": [
           "main",
           "additional"
-        ]
+        ],
+        "body_fields": [
+          "/status"
+        ],
+        "body_const": {
+          "/status": "CANCELLING"
+        }
       },
       "payment_list": {
         "method": "GET",
@@ -281,194 +298,6 @@
           "/currency",
           "/merchant_reference"
         ]
-      },
-      "refund_card": {
-        "method": "POST",
-        "path": "/poslink/v3/payment-requests",
-        "body_max": 4096,
-        "idempotency_header": "Idempotency-Key",
-        "account_field": "store_id",
-        "binding": "refund",
-        "amount": "/requested_amount/amount",
-        "roles": [
-          "main"
-        ],
-        "body_fields": [
-          "/terminal_id",
-          "/requested_amount/amount",
-          "/requested_amount/currency",
-          "/requested_amount/tip",
-          "/transaction_type",
-          "/merchant_reference",
-          "/epos_instance_id"
-        ],
-        "body_const": {
-          "/transaction_type": "REFUND"
-        }
-      },
-      "display_start": {
-        "method": "POST",
-        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
-        "body_max": 16384,
-        "idempotency_header": "Idempotency-Key",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "display_update": {
-        "method": "PUT",
-        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
-        "body_max": 16384,
-        "idempotency_header": "Idempotency-Key",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "display_get": {
-        "method": "GET",
-        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "display_clear": {
-        "method": "DELETE",
-        "path": "/poslink/v1/stores/{account}/terminals/{param:terminal}/customer-display",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "receipt_print": {
-        "method": "POST",
-        "path": "/poslink/v1/receipt-requests",
-        "body_max": 16384,
-        "account_field": "store_id",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "receipt_status": {
-        "method": "GET",
-        "path": "/poslink/v1/receipt-requests/{param:id}/status",
-        "transport": "sse",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "config_set": {
-        "method": "PUT",
-        "path": "/poslink/v1/stores/{account}/configs/{param:key}",
-        "body_max": 256,
-        "roles": [
-          "main"
-        ],
-        "body_fields": [
-          "/value"
-        ]
-      },
-      "store_get": {
-        "method": "GET",
-        "path": "/poslink/v1/stores/{account}",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "tab_create": {
-        "method": "POST",
-        "path": "/poslink/v1/tabs",
-        "body_max": 1024,
-        "idempotency_header": "Idempotency-Key",
-        "account_field": "store_id",
-        "roles": [
-          "main"
-        ],
-        "body_fields": [
-          "/tab_name",
-          "/merchant_reference",
-          "/currency_code",
-          "/epos_instance_id"
-        ]
-      },
-      "tab_list": {
-        "method": "GET",
-        "path": "/poslink/v1/tabs",
-        "query": [
-          "status",
-          "merchant_reference",
-          "after",
-          "before",
-          "limit"
-        ],
-        "account_query": "store_id",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "tab_get": {
-        "method": "GET",
-        "path": "/poslink/v1/tabs/{param:id}",
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "tab_update": {
-        "method": "PATCH",
-        "path": "/poslink/v1/tabs/{param:id}",
-        "body_max": 16384,
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "tab_close": {
-        "method": "DELETE",
-        "path": "/poslink/v1/tabs/{param:id}",
-        "roles": [
-          "main"
-        ]
-      },
-      "tab_bill": {
-        "method": "POST",
-        "path": "/poslink/v1/tabs/{param:id}/bill",
-        "body_max": 16384,
-        "roles": [
-          "main",
-          "additional"
-        ]
-      },
-      "tab_error": {
-        "method": "POST",
-        "path": "/poslink/v1/tabs/{param:id}/errors",
-        "body_max": 1024,
-        "roles": [
-          "main",
-          "additional"
-        ],
-        "body_fields": [
-          "/terminal_id",
-          "/error_code",
-          "/message"
-        ]
-      }
-    },
-    "revoke": {
-      "method": "POST",
-      "path": "/oauth/v2/oauth-revoke",
-      "auth": "none",
-      "form": {
-        "client_id": "{pair:client_id}",
-        "client_secret": "{pair:client_secret}",
-        "token": "{token}",
-        "token_type_hint": "access_token"
       }
     }
   }

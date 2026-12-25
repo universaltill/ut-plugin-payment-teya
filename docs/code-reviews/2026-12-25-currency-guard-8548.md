@@ -49,3 +49,14 @@ failing against the mutant). Tested only against the fake: no sandbox run of a r
 CZK's unit at Teya; whether Teya counts ISK with 0 decimals (both on the call's question list). A
 pairing answer with `expires_in: 0` (Teya: the code has already expired) is read as "no value" and falls
 back to the 10-minute default (src/pairview.go): noted, not changed here.
+
+## 0.4.7: connect block equals the cloud seed
+
+The post-deploy check found the manifest's `connect` block (digest 022a507c..., `expires_at`, 23 relay
+ops) different from the cloud's reviewed Teya seed (ut-cloud internal/providerconnect/descriptors/teya.json,
+digest 537e63f6..., `expires_in`, 7 ops). The block is now the seed (canonical-equal; pinned by
+`TestManifestConnectBlockEqualsTheCloudSeed`, which mirrors descriptor.go `canonical` + `digest`). The 16
+ops the seed lacks (refund_card, display_start|update|get|clear, receipt_print|status, config_set,
+store_get, tab_create|list|get|update|close|bill|error) belong only to hooks the manifest does not declare;
+they moved to `src/testdata/relay-unseeded.json` for the tests. No live path needs them, so the seed is not
+widened. `scripts/check_connect.py` knows `pairing.expires_in` (the live cloud parser does).

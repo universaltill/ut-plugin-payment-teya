@@ -19,7 +19,7 @@ func newRig(t *testing.T) *rig {
 	clk := &fakeClock{t: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)}
 	f := newFake(t, clk)
 	b := newBroker(f)
-	b.ops = manifestRelay(t)
+	b.ops = testRelay(t)
 	b.bindRefund(1 << 40) // core's refund ceiling; pay() rebinds to the sale
 	return &rig{f: f, b: b, clk: clk, kv: newKV()}
 }

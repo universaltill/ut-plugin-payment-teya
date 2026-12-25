@@ -11,7 +11,7 @@ Owner rule 2026-12-16: no third-party code in core, one generic provider protoco
 | `pairing.status` `GET /poslink/v1/epos/pairings/{pairing_id}/events` | OpenAPI, Server-Sent Events | documented URL; Teya streams, there is no poll endpoint (see "not in the parser yet") |
 | `pairing.state` `/status`, `states` `PAIRED` to `connected`, `EXPIRED` to `expired`, `CANCELLED` to `cancelled` | `EposPairingStatus` | documented values; the mapping words are the engine vocabulary (UNVERIFIED until the engine runs) |
 | `pairing.terminal_id` `/terminal_id`, `account_id` `/store_id` | `EposPairingPairedEvent` | documented |
-| `pairing.ttl_s` 300 | pairing guide and spec, read 2026-12-24: the start answer has `expires_in` 300 (seconds), no longer `expires_at` | documented; the cloud cannot read `expires_in` yet, so the fixed 300 s is the limit (see below) |
+| `pairing.ttl_s` 300 | pairing guide and spec, read 2026-12-24: the start answer has `expires_in` 300 (seconds), no longer `expires_at` | documented; the cloud reads `expires_in` since ut-cloud dde07c4b8 (seed train C) |
 | `relay.payment_list` query `merchant_reference` | OpenAPI `GET /poslink/v2/payment-requests`, read 2026-12-24 (exact match) | documented, run only against the fake |
 | `scopes` `epos_pairing`, `client_auth` `basic`, `token_url` `https://id.teya.com/oauth/v2/oauth-token`, `call_auth` `per_grant_client_pair` | auth.md "Pairing Flow, Step 1" | documented |
 | `environments`: `live` only, `hosts` `id.teya.com`, `api.teya.com` | docs | no `test` environment: no staging host is known, and a test shop (ADR-0204) must never pair against live Teya. A test shop gets `not_configured`. Add `test` only when Teya names a staging host |
@@ -30,7 +30,7 @@ They must stay out of the manifest until `connect.go` knows them:
 
 Added 2026-12-24 (0.4.4):
 
-- `pairing.expires_in`: a pointer to the code's life in seconds. The parser knows only `expires_at` (a time), which Teya dropped, so the cloud falls back to `ttl_s`. The till counts from the cloud's clock after the answer came, so a code can show for the length of that call longer than Teya keeps it.
+- `pairing.expires_in`: a pointer to the code's life in seconds, read by the cloud since dde07c4b8 (`ttl_s` is the fallback). Since 0.4.7 the whole `connect` block equals the cloud's reviewed seed (ut-cloud internal/providerconnect/descriptors/teya.json, digest 537e63f6..., test `src/connectseed_test.go`). The till counts from the cloud's clock after the answer came, so a code can show for the length of that call longer than Teya keeps it.
 
 The two first bullets above are history: the engine reads the stream (`transport: sse`) and stores the one-time credentials today. The `revoke` call exists and was seen in the sandbox (2026-12-19); the live host is not proven.
 

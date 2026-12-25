@@ -521,8 +521,14 @@ func TestTabIdsAndNamesAreNeverLogged(t *testing.T) {
 
 // ---- cross-cutting ----
 
-func TestEveryExtraOpIsDeclaredInTheManifestWithNoUrl(t *testing.T) {
-	ops := manifestRelay(t)
+func TestEveryExtraOpIsDeclaredWithNoUrlAndOnlySeededOnesInTheManifest(t *testing.T) {
+	seeded := manifestRelay(t)
+	for op := range unseededRelay(t) {
+		if _, ok := seeded[op]; ok {
+			t.Fatalf("unseeded op %s is in the manifest", op)
+		}
+	}
+	ops := testRelay(t)
 	raw, _ := json.Marshal(ops)
 	if strings.Contains(string(raw), "http") {
 		t.Fatalf("a relay op names a host: %s", raw)
@@ -531,7 +537,7 @@ func TestEveryExtraOpIsDeclaredInTheManifestWithNoUrl(t *testing.T) {
 		opReceiptStatus, opConfigSet, opStoreGet, opTabCreate, opTabList, opTabGet, opTabUpdate, opTabClose, opTabBill, opTabError} {
 		s, ok := ops[op]
 		if !ok {
-			t.Fatalf("op %s missing from manifest connect.relay", op)
+			t.Fatalf("op %s missing from the manifest and the unseeded list", op)
 		}
 		if !strings.HasPrefix(s.Path, "/poslink/") {
 			t.Fatalf("%s path %s", op, s.Path)
