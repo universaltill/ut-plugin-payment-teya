@@ -174,10 +174,13 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 		if tip < 0 {
 			return relayEnv{}, "invalid_amount"
 		}
+		if unsupportedCurrency(str(m, "currency")) {
+			return relayEnv{}, "currency_unsupported" // never sent (host.go teyaCurrencies)
+		}
 		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: map[string]any{
 			"terminal_id": term,
 			"requested_amount": map[string]any{
-				"amount": num(m, "amount_minor"), "currency": strings.ToUpper(str(m, "currency")), "tip": tip,
+				"amount": num(m, "amount_minor"), "currency": upperCode(str(m, "currency")), "tip": tip,
 			},
 			"transaction_type":   kind,
 			"merchant_reference": str(m, "merchant_reference"),
@@ -210,8 +213,11 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 			"amount":             num(m, "amount_minor"),
 			"merchant_reference": str(m, "merchant_reference"),
 		}
-		if c := str(m, "currency"); c != "" {
-			body["currency"] = strings.ToUpper(c)
+		if c := upperCode(str(m, "currency")); c != "" {
+			if unsupportedCurrency(c) {
+				return relayEnv{}, "currency_unsupported" // never sent (host.go teyaCurrencies)
+			}
+			body["currency"] = c
 		}
 		return relayEnv{IdempotencyKey: str(m, "idempotency_key"), Body: body}, ""
 	case opReceiptText, opDisplayStart, opDisplayUpdate, opDisplayGet, opDisplayClear, opReceiptPrint, opReceiptStatus,

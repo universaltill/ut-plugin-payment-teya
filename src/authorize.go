@@ -607,7 +607,7 @@ func (c *charger) startRequest(seq int) (outcome, bool) {
 		"idempotency_key":    idemKey(r.Event, strconv.Itoa(seq)),
 		"terminal_id":        r.Reader,
 		"amount_minor":       r.Amount,
-		"currency":           strings.ToUpper(r.Currency),
+		"currency":           upperCode(r.Currency),
 		"merchant_reference": ref,
 		"tip_minor":          r.Tip,
 	}
