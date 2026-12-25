@@ -15,6 +15,13 @@ package main
 //     leaves a small note and the look is answered from that: no call at all.
 //   - to settle an unknown payment (at most 10 s). Then no authorize runs: the
 //     note is closed or old, and Teya is asked.
+//
+// For the till's caller of this hook (NOT BUILT yet, ut-docs#6577): when the
+// answer is `pending` (the request may still be on the machine and can still
+// be paid) and the cashier chooses Pay again or another method, the till must
+// first call payment.teya.cancel for that sale. Only then may it start a new
+// try or take another method; otherwise the old request can still be paid
+// on the machine and the customer pays twice. This hook never cancels.
 
 import (
 	"encoding/json"

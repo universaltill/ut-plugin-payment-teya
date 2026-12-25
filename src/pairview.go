@@ -17,8 +17,15 @@ package main
 //
 // There is no `confirm`: the code is typed on the shop's own card machine, so
 // there is no login-CSRF step (design-provider-connection-framework s3,
-// flow (b)). `user_code` and `expires_at` are Teya's DOCUMENTED field names
-// (POSLink createPairing); that the engine forwards them as-is, the extra
+// flow (b)). `user_code` and `expires_in` are Teya's DOCUMENTED field names
+// (POSLink CreateEposPairingResponse, docs.teya.com/apis/poslink/openapi.yaml
+// and /poslink/authenticate.md, saved 2026-12-25 as
+// records/teya/poslink-openapi-2026-12-25.yaml and auth-2026-12-25.md):
+// `expires_in` is "Seconds left to redeem the code, counted from when the
+// response is sent. 0 when the code has already expired.", example 300 (the
+// docs give 300 only as the example, not as a fixed life). Older copies of
+// the docs named `expires_at` (ISO 8601), still read as a fallback. That the
+// engine forwards them as-is, the extra
 // `terminal_id` on status and the state words are ASSUMED until the cloud's
 // pairing_code engine exists (it answers 501 not_supported today).
 //
