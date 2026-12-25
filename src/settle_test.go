@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
-	"time"
 )
 
 // Settling what we are not sure about (ut-docs#8548). Two rules: an answer that
@@ -305,87 +304,6 @@ func TestOldAttemptRecordWithNoRequestIDIsNotClean(t *testing.T) {
 	r.b.refusals = map[string][]string{opPaymentStart: {"rate_limited"}}
 	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
 		t.Fatalf("want outcome_unknown, got %+v", o)
-	}
-}
-
-// ---- payment.teya.status: read-only verdict of one authorize call ----
-
-func (r *rig) status(event string, amount, tip int64) map[string]any {
-	var m map[string]any
-	raw := statusAnswer(r.b, r.clk, r.kv, eventPayload{AuthorizeRequestID: event, Amount: amount, TipAmount: tip})
-	_ = json.Unmarshal(raw, &m)
-	return m
-}
-
-func TestStatusVerdicts(t *testing.T) {
-	cases := []struct {
-		status, reason, outcome, code, progress string
-	}{
-		{"NEW", "", "pending", "", "not_on_machine"},
-		{"IN_PROGRESS", "", "pending", "", "on_machine"},
-		{"CANCELLING", "", "pending", "", "cancelling"},
-		{"A_NEW_WORD", "", "pending", "", ""},
-		{"SUCCESSFUL", "", "approved", "", ""},
-		{"CANCELLED", "CANCELLED_BY_USER", "cancelled", "cancelled", ""},
-		{"FAILED", "CANCELLED_BY_USER", "cancelled", "cancelled", ""},
-		{"FAILED", "DECLINED_ONLINE", "declined", "card_declined", ""},
-		{"FAILED", "CONNECTION_ERROR", "declined", "payment_failed", ""},
-	}
-	for _, c := range cases {
-		r := newRig(t)
-		r.f.tapAfter = 0
-		r.f.reqs["pr_1"] = &fakeRequest{ID: "pr_1", Terminal: termUUID, Status: c.status, Reason: c.reason, Amount: 500, Created: r.clk.now()}
-		_ = putAttempt(r.kv, attempt{Event: "e", ID: "pr_1"})
-		before := r.kv.puts
-		m := r.status("e", 500, 0)
-		got := []any{m["outcome"], m["decline_code"], m["progress"]}
-		for i, want := range []string{c.outcome, c.code, c.progress} {
-			if s, _ := got[i].(string); s != want {
-				t.Errorf("%s/%s: field %d = %q, want %q (%v)", c.status, c.reason, i, s, want, m)
-			}
-		}
-		if c.outcome == "approved" && m["transaction_ref"] != "gw_pr_1" {
-			t.Errorf("approved without the refund reference: %v", m)
-		}
-		if r.kv.puts != before || len(r.f.reqs) != 1 || contains(r.b.log, opPaymentStart) || contains(r.b.log, opPaymentCancel) {
-			t.Errorf("%s: status must change nothing: puts %d>%d log %v", c.status, before, r.kv.puts, r.b.log)
-		}
-	}
-}
-
-func TestStatusNeverGuesses(t *testing.T) {
-	r := newRig(t)
-	if m := r.status("never-seen", 500, 0); m["outcome"] != "pending" || len(r.b.log) != 0 {
-		t.Fatalf("an event this till does not know is pending, got %v", m)
-	}
-	if m := r.status("", 500, 0); m["outcome"] != "pending" {
-		t.Fatalf("no event id: %v", m)
-	}
-	_ = putAttempt(r.kv, attempt{Event: "e", ID: "pr_1"})
-	r.b.down = true
-	if m := r.status("e", 500, 0); m["outcome"] != "pending" {
-		t.Fatalf("no answer is pending, got %v", m)
-	}
-	r.b.down = false
-	r.f.reqs["pr_1"] = &fakeRequest{ID: "pr_1", Status: "SUCCESSFUL", Amount: 400, Created: r.clk.now()}
-	if m := r.status("e", 500, 0); m["outcome"] != "pending" {
-		t.Fatalf("Teya took less than the sale: never approved, got %v", m)
-	}
-	if m := r.status("e", 0, 0); m["outcome"] != "pending" {
-		t.Fatalf("without the sale's amount a paid request cannot be checked, got %v", m)
-	}
-}
-
-func TestStatusFindsALostStartByOurReference(t *testing.T) {
-	r := newRig(t)
-	r.b.refusals = map[string][]string{opPaymentStart: {"", "offline"}}
-	r.b.lose = opPaymentStart
-	if o := r.pay("e", termRef, 500, "GBP"); o.reason != declineUnknown {
-		t.Fatalf("setup: %+v", o)
-	}
-	r.clk.sleep(10 * time.Second)
-	if m := r.status("e", 500, 0); m["outcome"] != "approved" || m["transaction_ref"] != "gw_pr_1" {
-		t.Fatalf("want the paid request, got %v", m)
 	}
 }
 

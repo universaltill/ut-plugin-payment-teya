@@ -212,8 +212,8 @@ func TestAttemptsStayBoundedInOneKey(t *testing.T) {
 	if n := len(loadAttempts(r.kv)); n != maxAttempts {
 		t.Fatalf("want %d attempts kept, got %d", maxAttempts, n)
 	}
-	if len(r.kv.m) != 1 {
-		t.Fatalf("one storage key only, got %d", len(r.kv.m))
+	if len(r.kv.m) != 2 { // the attempts and the progress note (status.go)
+		t.Fatalf("two storage keys only, got %d", len(r.kv.m))
 	}
 }
 

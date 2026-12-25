@@ -45,7 +45,7 @@ func cancelAsked(kv kvStore, event string) bool {
 }
 
 // cancelAnswer runs the hook and returns its stdout JSON.
-func cancelAnswer(b brokerAPI, kv kvStore, p eventPayload) []byte {
+func cancelAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
 	ev := strings.TrimSpace(p.AuthorizeRequestID)
 	out := func(o string) []byte {
 		j, _ := json.Marshal(map[string]string{"outcome": o})
@@ -59,6 +59,12 @@ func cancelAnswer(b brokerAPI, kv kvStore, p eventPayload) []byte {
 		return out(cancelNothing)
 	}
 	markCancel(kv, ev) // set first: the authorize loop sends the cancel too if we cannot
+	if _, running := runningNote(kv, clk, ev); a.ID == "" && !running {
+		// Its start answer was lost and no authorize is left to send the cancel
+		// (New sale): look for the request by our reference.
+		c := &charger{b: b, clk: clk, kv: kv, start: clk.now(), seq: a.Seq, req: request{Event: ev, Kind: a.Kind}}
+		a.ID, _ = c.findRequest(c.req.merchantRef(a.Seq))
+	}
 	if a.ID == "" {
 		return out(cancelQueued) // created at Teya or not, we do not know its id yet
 	}

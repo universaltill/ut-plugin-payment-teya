@@ -9,8 +9,6 @@ package main
 //     merchant_reference (GET /poslink/v2/payment-requests, exact match).
 //   - Refunds: refundlog.go. Teya has no call to read a refund: the same key and
 //     body is the only safe question.
-//   - payment.teya.status reads the verdict of one authorize call and changes
-//     nothing.
 
 import (
 	"encoding/json"
@@ -88,83 +86,4 @@ func (r request) merchantRef(seq int) string {
 		return idemKey("ref", r.Event, fmt.Sprint(seq), kindRefundCard)
 	}
 	return idemKey("ref", r.Event, fmt.Sprint(seq))
-}
-
-// ---- payment.teya.status ----
-
-// statusAnswer is the stdout JSON of payment.teya.status (ADR-0201 s3, card
-// ut-docs#6577): the verdict of the authorize call authorize_request_id, whose
-// amount and tip the till sends along. outcome is approved, declined, cancelled
-// or pending. "pending" is every case without a final word from Teya; progress
-// then says where the request is, when Teya said so:
-//
-//	not_on_machine  Teya has it, the machine has not taken it (is it on, online,
-//	                in Integrated mode?)
-//	on_machine      the customer or the cashier is busy on the machine
-//	cancelling      a cancel was asked and is not confirmed
-//
-// Read-only: it never starts or cancels a request and writes nothing.
-func statusAnswer(b brokerAPI, clk clock, kv kvStore, p eventPayload) []byte {
-	out := func(m map[string]any) []byte {
-		j, _ := json.Marshal(m)
-		return j
-	}
-	pending := func(progress string) []byte {
-		m := map[string]any{"outcome": "pending"}
-		if progress != "" {
-			m["progress"] = progress
-		}
-		return out(m)
-	}
-	a, ok := findAttempt(kv, p.AuthorizeRequestID)
-	if !ok || p.Amount <= 0 {
-		return pending("")
-	}
-	c := &charger{b: b, clk: clk, kv: kv, start: clk.now(), seq: a.Seq, noSlip: true,
-		req: request{Event: p.AuthorizeRequestID, Amount: p.Amount, Tip: p.TipAmount}}
-	id := a.ID
-	if id == "" {
-		id, _ = c.findRequest(c.req.merchantRef(a.Seq))
-	}
-	if id == "" {
-		return pending("")
-	}
-	s, _ := c.status(id)
-	if s == nil {
-		return pending("")
-	}
-	verdict := func(code string) []byte {
-		word := "declined"
-		if code == declineCancelled {
-			word = "cancelled"
-		}
-		return out(map[string]any{"outcome": word, "decline_code": code})
-	}
-	asked := cancelAsked(kv, p.AuthorizeRequestID)
-	switch s.Status {
-	case stSuccessful:
-		o := c.paid(s)
-		if !o.approved { // less than the sale was captured: a person settles it
-			return pending("")
-		}
-		m := map[string]any{"outcome": "approved", "transaction_ref": o.ref}
-		if o.auth != "" {
-			m["auth_code"] = o.auth
-		}
-		if o.tip > 0 {
-			m["tip_amount"] = o.tip
-		}
-		return out(m)
-	case stFailed:
-		return verdict(failedCode(s.Reason, asked, true))
-	case stCancelled:
-		return verdict(cancelledCode(s.Reason, asked, true))
-	case "NEW":
-		return pending("not_on_machine")
-	case "IN_PROGRESS":
-		return pending("on_machine")
-	case "CANCELLING":
-		return pending("cancelling")
-	}
-	return pending("")
 }
