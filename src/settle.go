@@ -6,7 +6,12 @@ package main
 //     EARLIER call of the same payment or refund may have reached Teya, a later
 //     refusal proves nothing: the outcome stays unknown.
 //   - A sale whose request id we never got is looked for by our own
-//     merchant_reference (GET /poslink/v2/payment-requests, exact match).
+//     merchant_reference (GET /poslink/v2/payment-requests, exact match). The
+//     query parameter is documented on getPaymentsV2: "merchant_reference:
+//     The merchant reference to filter requests by", 1..100 characters
+//     (docs.teya.com/apis/poslink/openapi.yaml, saved 2026-12-25 as
+//     records/teya/poslink-openapi-2026-12-25.yaml; the older saved copy did
+//     not list it). The cloud allows it from Teya seed train C on.
 //   - Refunds: refundlog.go. Teya has no call to read a refund: the same key and
 //     body is the only safe question.
 

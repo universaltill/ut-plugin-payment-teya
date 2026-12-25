@@ -408,6 +408,38 @@ func manifestRelay(t *testing.T) map[string]relayOpSpec {
 	return m.Connect.Relay
 }
 
+// unseededRelay are the relay ops of hooks core does not call yet (display,
+// print, config, store, tab, the unreferenced card refund). They are NOT in
+// the manifest: its connect block must equal the cloud's reviewed Teya seed
+// (connectseed_test.go), which does not allow them. Kept here so the code
+// behind those hooks stays tested; adding one to the manifest needs a reviewed
+// change of the cloud seed first.
+func unseededRelay(t *testing.T) map[string]relayOpSpec {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/relay-unseeded.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops map[string]relayOpSpec
+	if err := json.Unmarshal(raw, &ops); err != nil || len(ops) == 0 {
+		t.Fatalf("testdata/relay-unseeded.json: %v", err)
+	}
+	return ops
+}
+
+// testRelay is what the fake cloud allows in tests: the seed plus the
+// unseeded ops above.
+func testRelay(t *testing.T) map[string]relayOpSpec {
+	ops := manifestRelay(t)
+	for k, v := range unseededRelay(t) {
+		if _, dup := ops[k]; dup {
+			t.Fatalf("op %s is both in the manifest and in the unseeded list", k)
+		}
+		ops[k] = v
+	}
+	return ops
+}
+
 type fakeBroker struct {
 	f       *fakePOSLink
 	ops     map[string]relayOpSpec
