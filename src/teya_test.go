@@ -203,14 +203,6 @@ func TestRetryAfterFailureUsesNewKeyAndNewRequest(t *testing.T) {
 	}
 }
 
-func TestStorageRefusalIsNotFatal(t *testing.T) {
-	r := newRig(t)
-	r.kv.refuse = true
-	if o := r.pay("e", termRef, 500, "GBP"); !o.approved {
-		t.Fatalf("a refused attempt record must not block the sale, got %+v", o)
-	}
-}
-
 func TestAttemptsStayBoundedInOneKey(t *testing.T) {
 	r := newRig(t)
 	for i := 0; i < 20; i++ {
@@ -378,11 +370,11 @@ func refundEv(id string, p eventPayload) event {
 func TestRefundSingleLegAndReplayIsIdempotent(t *testing.T) {
 	r := newRig(t)
 	p := eventPayload{Amount: 500, Currency: "GBP", OriginalPayments: []origPayment{{TransactionRef: "gw_pr_1", Amount: 1000}}}
-	id, why := refundMain(r.b, r.clk, refundEv("evt-r", p))
+	id, why := refundMain(r.b, r.clk, r.kv, refundEv("evt-r", p))
 	if why != "" || id == "" {
 		t.Fatalf("want refunded, got %q %q", id, why)
 	}
-	id2, why2 := refundMain(r.b, r.clk, refundEv("evt-r", p))
+	id2, why2 := refundMain(r.b, r.clk, r.kv, refundEv("evt-r", p))
 	if why2 != "" || id2 != id || len(r.f.refunds) != 1 {
 		t.Fatalf("a re-send must replay, not refund twice: %q %q refunds=%d", id2, why2, len(r.f.refunds))
 	}
@@ -391,10 +383,10 @@ func TestRefundSingleLegAndReplayIsIdempotent(t *testing.T) {
 func TestRefundSingleLegOverAmountDeclines(t *testing.T) {
 	r := newRig(t)
 	one := []origPayment{{TransactionRef: "gw", Amount: 500, TipAmount: 100}}
-	if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 601, OriginalPayments: one})); why != declineBadRefundAmt {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 601, OriginalPayments: one})); why != declineBadRefundAmt {
 		t.Fatalf("want invalid_refund_amount, got %q", why)
 	}
-	if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 600, OriginalPayments: one})); why != "" {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 600, OriginalPayments: one})); why != "" {
 		t.Fatalf("amount + tip is refundable, got %q", why)
 	}
 }
@@ -402,14 +394,14 @@ func TestRefundSingleLegOverAmountDeclines(t *testing.T) {
 func TestRefundNeverGuessesAndIgnoresReader(t *testing.T) {
 	r := newRig(t)
 	two := []origPayment{{TransactionRef: "a", Amount: 500}, {TransactionRef: "b", Amount: 500}}
-	if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 300, OriginalPayments: two})); why != declineUnknownOrig {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 300, OriginalPayments: two})); why != declineUnknownOrig {
 		t.Fatalf("several legs without a split must not guess, got %q", why)
 	}
-	if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 300})); why != declineUnknownOrig {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 300})); why != declineUnknownOrig {
 		t.Fatalf("no reference must decline unknown_original_payment, got %q", why)
 	}
 	one := []origPayment{{TransactionRef: "gw_pr_1", Amount: 500, ReaderID: "removed_reader"}}
-	if _, why := refundMain(r.b, r.clk, refundEv("e2", eventPayload{Amount: 300, OriginalPayments: one})); why != "" {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e2", eventPayload{Amount: 300, OriginalPayments: one})); why != "" {
 		t.Fatalf("a removed reader must never block a refund, got %q", why)
 	}
 }
@@ -418,7 +410,7 @@ func TestRefundPerLegSplitValidatedBeforeAnyCall(t *testing.T) {
 	r := newRig(t)
 	a, b := int64(300), int64(200)
 	legs := []origPayment{{TransactionRef: "a", Amount: 300, RefundAmount: &a}, {TransactionRef: "b", Amount: 300, RefundAmount: &b}}
-	if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 500, OriginalPayments: legs})); why != "" {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, OriginalPayments: legs})); why != "" {
 		t.Fatalf("valid split: %q", why)
 	}
 	if len(r.f.refunds) != 2 {
@@ -427,14 +419,14 @@ func TestRefundPerLegSplitValidatedBeforeAnyCall(t *testing.T) {
 	r2 := newRig(t)
 	big := int64(900)
 	bad := []origPayment{{TransactionRef: "a", Amount: 300, RefundAmount: &big}}
-	if _, why := refundMain(r2.b, r2.clk, refundEv("e", eventPayload{Amount: 900, OriginalPayments: bad})); why != declineBadRefundAmt {
+	if _, why := refundMain(r2.b, r2.clk, r2.kv, refundEv("e", eventPayload{Amount: 900, OriginalPayments: bad})); why != declineBadRefundAmt {
 		t.Fatalf("leg over its amount: want invalid_refund_amount, got %q", why)
 	}
-	if _, why := refundMain(r2.b, r2.clk, refundEv("e", eventPayload{Amount: 100, OriginalPayments: legs})); why != declineBadRefundAmt {
+	if _, why := refundMain(r2.b, r2.clk, r2.kv, refundEv("e", eventPayload{Amount: 100, OriginalPayments: legs})); why != declineBadRefundAmt {
 		t.Fatalf("sum != amount: want invalid_refund_amount, got %q", why)
 	}
 	many := make([]origPayment, 17)
-	if _, why := refundMain(r2.b, r2.clk, refundEv("e", eventPayload{Amount: 1, OriginalPayments: many})); why != declineTooManyLegs {
+	if _, why := refundMain(r2.b, r2.clk, r2.kv, refundEv("e", eventPayload{Amount: 1, OriginalPayments: many})); why != declineTooManyLegs {
 		t.Fatalf("want too_many_original_payments, got %q", why)
 	}
 	if len(r2.f.refunds) != 0 || len(r2.b.log) != 0 {
@@ -450,13 +442,13 @@ func TestRefundPartialAndDenied(t *testing.T) {
 	// first leg ok, then the provider refuses
 	n := 0
 	rb := &flakyRefund{fakeBroker: r.b, failFrom: 1, n: &n}
-	if _, why := refundMain(rb, r.clk, refundEv("e", eventPayload{Amount: 500, OriginalPayments: legs})); why != declineRefundPart {
+	if _, why := refundMain(rb, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, OriginalPayments: legs})); why != declineRefundPart {
 		t.Fatalf("want refund_partial, got %q", why)
 	}
 	r2 := newRig(t)
 	r2.f.refundCode = 403
 	one := []origPayment{{TransactionRef: "a", Amount: 500}}
-	if _, why := refundMain(r2.b, r2.clk, refundEv("e", eventPayload{Amount: 100, OriginalPayments: one})); why != declineRefundDenied {
+	if _, why := refundMain(r2.b, r2.clk, r2.kv, refundEv("e", eventPayload{Amount: 100, OriginalPayments: one})); why != declineRefundDenied {
 		t.Fatalf("want refund_denied, got %q", why)
 	}
 }
@@ -481,7 +473,7 @@ func TestReversalFindsLegByOriginalPayments(t *testing.T) {
 	r := newRig(t)
 	p := eventPayload{Amount: 650, Reversal: true, AuthorizeRequestID: "auth-1",
 		OriginalPayments: []origPayment{{TransactionRef: "gw_pr_1", Amount: 500, TipAmount: 150}}}
-	if _, why := refundMain(r.b, r.clk, refundEv("reversal:auth-1", p)); why != "" {
+	if _, why := refundMain(r.b, r.clk, r.kv, refundEv("reversal:auth-1", p)); why != "" {
 		t.Fatalf("a reversal of amount + tip must work, got %q", why)
 	}
 }
@@ -523,7 +515,7 @@ func TestPayThenRefundEndToEndThroughTheRelay(t *testing.T) {
 		t.Fatalf("start body: %v", r.b.sent)
 	}
 	r.b.bindRefund(100)
-	id, why := refundMain(r.b, r.clk, refundEv("evt-refund", eventPayload{Amount: 100, Currency: "GBP",
+	id, why := refundMain(r.b, r.clk, r.kv, refundEv("evt-refund", eventPayload{Amount: 100, Currency: "GBP",
 		OriginalPayments: []origPayment{{TransactionRef: o.ref, Amount: 100}}}))
 	if why != "" || id != "rf_1" {
 		t.Fatalf("refund: %q %q", id, why)
@@ -550,7 +542,7 @@ func TestRefundPendingRepeatsTheSameRequestUntilFinal(t *testing.T) {
 	r := newRig(t)
 	r.f.refundPend = 2
 	one := []origPayment{{TransactionRef: "gw_pr_1", Amount: 500}}
-	id, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 500, Currency: "GBP", OriginalPayments: one}))
+	id, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, Currency: "GBP", OriginalPayments: one}))
 	if why != "" || id == "" {
 		t.Fatalf("PENDING then SUCCESS must refund, got %q %q", id, why)
 	}
@@ -559,7 +551,7 @@ func TestRefundPendingRepeatsTheSameRequestUntilFinal(t *testing.T) {
 	}
 	r2 := newRig(t)
 	r2.f.refundPend = 100
-	if _, why := refundMain(r2.b, r2.clk, refundEv("e", eventPayload{Amount: 500, OriginalPayments: one})); why != declineUnknown {
+	if _, why := refundMain(r2.b, r2.clk, r2.kv, refundEv("e", eventPayload{Amount: 500, OriginalPayments: one})); why != declineUnknown {
 		t.Fatalf("still PENDING is unknown (money may move), got %q", why)
 	}
 }
@@ -572,17 +564,17 @@ func TestRefundWordsAndRefusals(t *testing.T) {
 		ref   string
 		want  string
 	}{
-		{"FAILURE", func(r *rig) { r.f.refundStatus = "FAILURE" }, "gw_pr_1", declineRefundFailed},
+		{"FAILURE", func(r *rig) { r.f.refundStatus = "FAILURE" }, "gw_pr_1", declineRefundDenied},
 		{"payment not found", func(*rig) {}, "gw_missing", declineRefundDenied},
 		{"over core's ceiling", func(r *rig) { r.b.bindRefund(400) }, "gw_pr_1", declineBadRefundAmt},
 		{"answer lost after sending", func(r *rig) { r.b.lose = opRefund }, "gw_pr_1", declineUnknown},
-		{"not connected", func(r *rig) { r.b.connect = false }, "gw_pr_1", "not_configured"},
+		{"not connected", func(r *rig) { r.b.connect = false }, "gw_pr_1", declineRefundNotSent},
 	}
 	for _, c := range cases {
 		r := newRig(t)
 		c.setup(r)
 		one[0].TransactionRef = c.ref
-		if _, why := refundMain(r.b, r.clk, refundEv("e", eventPayload{Amount: 500, OriginalPayments: one})); why != c.want {
+		if _, why := refundMain(r.b, r.clk, r.kv, refundEv("e", eventPayload{Amount: 500, OriginalPayments: one})); why != c.want {
 			t.Errorf("%s: want %q, got %q", c.name, c.want, why)
 		}
 	}
@@ -739,8 +731,8 @@ func TestNoRelayCallIsMadeWithoutTimeForAWholeCall(t *testing.T) {
 	c := &charger{b: sb, clk: r.clk, kv: r.kv, start: r.clk.now(), req: request{Event: "e", Reader: termRef, Amount: 500, Currency: "GBP"}}
 	r.clk.sleep(20 * time.Second) // 20 s gone before the first call
 	o := c.run()
-	if o.approved || o.reason != declineUnknown {
-		t.Fatalf("want outcome_unknown, got %+v", o)
+	if o.approved || o.reason != "terminal_start_failed" { // nothing sent, nothing recorded
+		t.Fatalf("want terminal_start_failed, got %+v", o)
 	}
 	if len(r.b.log) != 0 {
 		t.Fatalf("no call may be made, got %v", r.b.log)

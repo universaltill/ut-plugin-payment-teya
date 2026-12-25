@@ -84,6 +84,10 @@ func errCode(raw []byte) string {
 	return e.Error.Code
 }
 
+// errKeyReused: Teya already holds a request under our Idempotency-Key with
+// another body (or for another payment). A request of this sale exists.
+const errKeyReused = "key_reused"
+
 func errBody(code string) []byte { return []byte(`{"error":{"code":"` + code + `"}}`) }
 
 // call runs one semantic op through the relay. ok=false: no answer at all (a
@@ -185,7 +189,7 @@ func toRelay(op string, m map[string]any) (relayEnv, string) {
 		return relayEnv{Params: map[string]string{"id": str(m, "id")}, Body: map[string]any{"status": "CANCELLING"}}, ""
 	case opPaymentList:
 		q := map[string]string{}
-		for _, k := range []string{"status", "transaction_type", "limit"} {
+		for _, k := range []string{"status", "transaction_type", "merchant_reference", "limit"} {
 			if v := str(m, k); v != "" {
 				q[k] = v
 			}
@@ -242,13 +246,16 @@ func teyaFail(op string, status int, body json.RawMessage) []byte {
 		Code string `json:"code"`
 	}
 	_ = json.Unmarshal(body, &e)
+	if op == opRefund {
+		return refundFail(status, e.Code)
+	}
 	switch {
 	case op == opPaymentCancel && cannotCancel(body):
 		return errBody("already_final")
-	case status == 401 || status == 403 && op != opRefund:
+	case status == 401 || status == 403:
 		return errBody("unauthorized")
-	case status == 403:
-		return errBody("refund_denied")
+	case status == 409 && (op == opPaymentStart || op == opRefundCard) && keyReused(e.Code):
+		return errBody(errKeyReused) // never "busy": the request may be paid
 	case status == 409 && (op == opPaymentStart || op == opRefundCard):
 		return errBody("terminal_busy")
 	case status == 409 && e.Code == "REQUEST_IN_PROGRESS":
@@ -261,21 +268,31 @@ func teyaFail(op string, status int, body json.RawMessage) []byte {
 		return errBody("basket_not_found")
 	case status == 404 && (op == opPaymentStart || op == opRefundCard):
 		return errBody("terminal_offline") // no such machine: nothing created
-	case status == 404 && op == opRefund:
-		return errBody("not_refundable") // TRANSACTION_NOT_FOUND: nothing refunded
 	case status == 404:
 		return errBody("not_found")
-	case status == 400 && op == opRefund && e.Code == "UNKNOWN":
-		// Teya: a refund with the same key may still be processing. Repeat it.
-		return []byte(`{"status":"PENDING"}`)
 	case status == 400 && strings.Contains(e.Code, "CURRENCY"):
 		return errBody("currency_unsupported")
-	case status == 400 && op == opRefund:
-		return errBody("not_refundable")
 	case status == 400 || status == 422 || status == 429:
 		return errBody("provider_unavailable") // refused: nothing created
 	}
 	return errBody("offline") // 5xx, 408, anything else: the outcome is unknown
+}
+
+// refundFail maps Teya's non-2xx answer to a referenced refund (createRefundV2).
+// "refund_denied" only for a definite refusal: this call moved no money. Any
+// doubt is "offline" (outcome unknown).
+func refundFail(status int, code string) []byte {
+	switch {
+	case status == 400 && code == "UNKNOWN":
+		// Teya: a refund with the same key may still be processing. Repeat it.
+		return []byte(`{"status":"PENDING"}`)
+	case status == 400 && (code == "BAD_REQUEST" || code == "TRANSACTION_NOT_ALLOWED"),
+		status == 401, status == 403, status == 404, status == 422, status == 429:
+		return errBody("refund_denied")
+	}
+	// 5xx, 408, a 400 whose code is missing or not in Teya's list, and every 409:
+	// CONFLICT can mean "already refunded", and that may have been us.
+	return errBody("offline")
 }
 
 // fromRelay maps POSLink's answer to the semantic answer the flow reads.
@@ -349,7 +366,7 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 		out["status"] = str(m, "status")
 	case opPaymentList:
 		items := []map[string]any{}
-		list, _ := m["payment_requests"].([]any)
+		list, isList := m["payment_requests"].([]any)
 		for _, it := range list {
 			r, _ := it.(map[string]any)
 			if r == nil || len(items) >= maxReaders*4 {
@@ -359,9 +376,11 @@ func fromRelay(op string, status int, body json.RawMessage) []byte {
 			if !ok {
 				continue
 			}
-			items = append(items, map[string]any{"terminal_id": ref, "status": str(r, "status")})
+			items = append(items, map[string]any{"terminal_id": ref, "status": str(r, "status"),
+				"id": str(r, "payment_request_id"), "merchant_reference": str(r, "merchant_reference")})
 		}
 		out["items"] = items
+		out["empty"] = isList && len(list) == 0 // Teya listed nothing (not: nothing we could read)
 	case opTerminalsList:
 		rows := []map[string]any{}
 		list, _ := m["terminals"].([]any)
@@ -448,4 +467,14 @@ func cannotCancel(body json.RawMessage) bool {
 		Code string `json:"code"`
 	}
 	return json.Unmarshal(body, &e) == nil && strings.HasPrefix(e.Code, "CANNOT_CANCEL_")
+}
+
+// keyReused: the documented 409 codes of a start whose Idempotency-Key is taken
+// (spec createPaymentV3; the guide "Use of Idempotency Key" names the longer one).
+func keyReused(code string) bool {
+	switch code {
+	case "IDEMPOTENCY_KEY_REUSED", "DIFFERENT_REQUEST_BODY_FOR_THE_SAME_IDEMPOTENCY_KEY", "LOCAL_PAYMENT_REQUEST_MISMATCH":
+		return true
+	}
+	return false
 }

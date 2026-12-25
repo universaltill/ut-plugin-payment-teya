@@ -44,20 +44,45 @@ func (c *fakeClock) now() time.Time        { return c.t }
 func (c *fakeClock) sleep(d time.Duration) { c.t = c.t.Add(d) }
 
 type memKV struct {
-	m       map[string]string
-	refuse  bool
-	puts    int
-	maxKeys int
+	m        map[string]string
+	refuse   bool
+	broken   bool // every read fails (not "no such key")
+	puts     int
+	forget   bool             // put says yes and keeps nothing
+	afterPut func(key string) // another plugin call writing in between
+	onRead   func(key string) // the same, just before a read
+	maxKeys  int
 }
 
-func newKV() *memKV                    { return &memKV{m: map[string]string{}} }
-func (k *memKV) get(key string) string { return k.m[key] }
+func newKV() *memKV { return &memKV{m: map[string]string{}} }
+func (k *memKV) get(key string) string {
+	v, _ := k.read(key)
+	return v
+}
+func (k *memKV) read(key string) (string, error) {
+	if k.onRead != nil {
+		k.onRead(key)
+	}
+	if k.broken {
+		return "", fmt.Errorf("unreadable")
+	}
+	return k.m[key], nil
+}
 func (k *memKV) put(key string, v []byte) error {
 	if k.refuse {
 		return fmt.Errorf("refused")
 	}
+	if len(v) > 64<<10 {
+		return fmt.Errorf("value over the host's 64 KiB")
+	}
 	k.puts++
+	if k.forget {
+		return nil
+	}
 	k.m[key] = string(v)
+	if k.afterPut != nil {
+		k.afterPut(key)
+	}
 	return nil
 }
 
@@ -67,6 +92,7 @@ type fakeRequest struct {
 	Type                              string
 	Created                           time.Time
 	Key                               string
+	Body                              string // the body the key was first used with
 }
 
 type fakePOSLink struct {
@@ -86,12 +112,13 @@ type fakePOSLink struct {
 	tip          int64
 	status401    bool
 	refundCode   int
+	refundErr    string // the code in a refused refund's body ("" = FORBIDDEN, "-" = no readable body)
 	refundStatus string // the refund answer's status word (default SUCCESS)
 	refundPend   int    // the first n answers of a refund key say PENDING
 	calls        []string
 	cancelWins   bool // a requested cancel ends the request CANCELLED
 	// pairing: POST /poslink/v1/epos/pairings answers the DOCUMENTED shape
-	// (pairing_id, user_code, expires_at). Teya documents an SSE events stream,
+	// (pairing_id, user_code, expires_in; Teya dropped expires_at in 2026-12). Teya documents an SSE events stream,
 	// not a poll: the GET /pairings/{id} poll and PENDING/COMPLETED/EXPIRED here
 	// stand in for what the cloud engine makes of it (ASSUMED)
 	pairings    map[string]*fakePairing
@@ -102,6 +129,8 @@ type fakePOSLink struct {
 	// cannotCancelHTTP: the HTTP status of a cancel on an ended request (the spec
 	// lists the CANNOT_CANCEL_* body among the 200 examples; 409 is also possible).
 	cannotCancelHTTP int
+	reusedCode       string // the code of a 409 for a key reused with another body
+	ignoreRef        bool   // the list ignores merchant_reference
 }
 
 type fakePairing struct{ ID, Code, Key string }
@@ -109,7 +138,7 @@ type fakePairing struct{ ID, Code, Key string }
 func newFake(t *testing.T, clk *fakeClock) *fakePOSLink {
 	f := &fakePOSLink{clk: clk, reqs: map[string]*fakeRequest{}, byKey: map[string]*fakeRequest{},
 		terminals: map[string]string{termUUID: "Counter"}, refunds: map[string]string{}, refundN: map[string]int{},
-		tapAfter: 3 * time.Second, outcome: "SUCCESSFUL", cannotCancelHTTP: 200, refundCode: 201, refundStatus: "SUCCESS"}
+		tapAfter: 3 * time.Second, outcome: "SUCCESSFUL", cannotCancelHTTP: 200, refundCode: 201, refundStatus: "SUCCESS", reusedCode: "IDEMPOTENCY_KEY_REUSED"}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -179,7 +208,7 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			f.pairings[pr.ID], f.pairByKey[key] = pr, pr
 		}
 		js(201, map[string]any{"pairing_id": pr.ID, "user_code": pr.Code,
-			"expires_at": f.clk.now().Add(10 * time.Minute).UTC().Format(time.RFC3339)})
+			"expires_in": 300})
 	case r.Method == "GET" && strings.HasPrefix(p, "/poslink/v1/epos/pairings/"):
 		pr, ok := f.pairings[strings.TrimPrefix(p, "/poslink/v1/epos/pairings/")]
 		if !ok {
@@ -203,7 +232,10 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			js(400, map[string]any{"code": "BAD_REQUEST"})
 			return
 		}
-		if old, ok := f.byKey[key]; ok { // replay: the same answer
+		if old, ok := f.byKey[key]; ok && old.Body != string(body) {
+			js(409, map[string]any{"code": f.reusedCode}) // spec createPaymentV3, 409 examples
+			return
+		} else if ok { // replay: the same answer
 			js(201, map[string]any{"payment_request_id": old.ID, "status": f.view(old).Status})
 			return
 		}
@@ -233,7 +265,7 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.seq++
 		nr := &fakeRequest{ID: fmt.Sprintf("pr_%d", f.seq), Terminal: in.TerminalID, Ref: in.Ref, Status: "NEW",
-			Amount: in.Amount.Amount, ReqTip: in.Amount.Tip, Type: in.Type, Created: f.clk.now(), Key: key}
+			Amount: in.Amount.Amount, ReqTip: in.Amount.Tip, Type: in.Type, Created: f.clk.now(), Key: key, Body: string(body)}
 		f.reqs[nr.ID], f.byKey[key] = nr, nr
 		js(201, map[string]any{"payment_request_id": nr.ID, "status": nr.Status, "transaction_type": in.Type,
 			"requested_amount": map[string]any{"amount": nr.Amount, "currency": in.Amount.Currency, "tip": nr.ReqTip}})
@@ -264,8 +296,9 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 		items := []any{}
 		for _, rq := range f.reqs {
 			f.view(rq)
-			if (q.Get("status") == "" || q.Get("status") == rq.Status) && (q.Get("terminal_id") == "" || q.Get("terminal_id") == rq.Terminal) {
-				items = append(items, map[string]any{"payment_request_id": rq.ID, "status": rq.Status, "terminal_id": rq.Terminal})
+			if (q.Get("status") == "" || q.Get("status") == rq.Status) && (q.Get("terminal_id") == "" || q.Get("terminal_id") == rq.Terminal) &&
+				(f.ignoreRef || q.Get("merchant_reference") == "" || q.Get("merchant_reference") == rq.Ref) { // exact match (docs, 2026-12)
+				items = append(items, map[string]any{"payment_request_id": rq.ID, "status": rq.Status, "terminal_id": rq.Terminal, "merchant_reference": rq.Ref})
 			}
 		}
 		js(200, map[string]any{"payment_requests": items})
@@ -308,7 +341,14 @@ func (f *fakePOSLink) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.refundCode != 201 {
-			js(f.refundCode, map[string]any{"code": "FORBIDDEN"})
+			switch f.refundErr {
+			case "-":
+				js(f.refundCode, map[string]any{})
+			case "":
+				js(f.refundCode, map[string]any{"code": "FORBIDDEN"})
+			default:
+				js(f.refundCode, map[string]any{"code": f.refundErr})
+			}
 			return
 		}
 		key := r.Header.Get("Idempotency-Key")
@@ -373,6 +413,9 @@ type fakeBroker struct {
 	down    bool // host cannot reach the broker at all
 	connect bool
 	lose    string // relay op whose reply is lost once AFTER the request reached Teya
+	// refusals: relay codes the cloud answers BEFORE sending anything, one per
+	// call of the op, in order ("" lets that call through).
+	refusals map[string][]string
 	// bind is core's binding for this dispatch (nil = none): the cloud checks
 	// the start's amount and the refund ceiling against it.
 	bind *struct {
@@ -433,6 +476,12 @@ func (b *fakeBroker) providerCall(provider, op string, in []byte) ([]byte, int32
 	}
 	if provider != "teya" {
 		return nil, -4
+	}
+	if q := b.refusals[op]; len(q) > 0 {
+		b.refusals[op] = q[1:]
+		if q[0] != "" {
+			return b.refuse(q[0])
+		}
 	}
 	if b.ops == nil {
 		return b.refuse("not_supported")

@@ -54,13 +54,21 @@ func (hostStorage) put(key string, v []byte) error {
 	return nil
 }
 
-func (hostStorage) get(key string) string {
+func (h hostStorage) get(key string) string {
+	v, _ := h.read(key)
+	return v
+}
+
+func (hostStorage) read(key string) (string, error) {
 	kp, kl := ptrOf([]byte(key))
-	v, _ := readGrow(func(dst []byte) int32 {
+	v, rc := readGrow(func(dst []byte) int32 {
 		dp, dc := ptrOf(dst)
 		return storageGet(kp, kl, dp, dc)
 	})
-	return v
+	if rc < 0 && rc != -1 { // -1 = no such key; anything else is a failed read
+		return "", os.ErrInvalid
+	}
+	return v, nil
 }
 
 const brokerBuf = 64 * 1024
@@ -147,11 +155,14 @@ func main() {
 	case strings.HasSuffix(ev.Type, ".cancel"):
 		_, _ = os.Stdout.Write(append(cancelAnswer(b, hostStorage{}, p), '\n'))
 		os.Exit(0)
+	case strings.HasSuffix(ev.Type, ".status"): // [U] no caller in core yet (ut-docs#6577)
+		_, _ = os.Stdout.Write(append(statusAnswer(b, realClock{}, hostStorage{}, p), '\n'))
+		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".readers"):
 		_, _ = os.Stdout.Write(append(readersAnswer(b, p), '\n'))
 		os.Exit(0)
 	case strings.HasSuffix(ev.Type, ".refund"):
-		ref, reason := refundMain(b, realClock{}, ev)
+		ref, reason := refundMain(b, realClock{}, hostStorage{}, ev)
 		if reason != "" {
 			decline(p.Amount, p.Currency, reason)
 		}

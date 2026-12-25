@@ -130,7 +130,7 @@ func cut(s string, n int) string {
 
 func currency(m map[string]any) (string, bool) {
 	c := strings.ToUpper(sv(m, "currency"))
-	return c, curRe.MatchString(c)
+	return c, curRe.MatchString(c) && !unsupportedCurrency(c)
 }
 
 func terminalOf(p map[string]any) (string, bool) { return teyaTerminal(sv(p, "reader_id")) }

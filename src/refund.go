@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 )
@@ -17,7 +18,6 @@ const (
 	declineTooManyLegs  = "too_many_original_payments"
 	declineBadRefundAmt = "invalid_refund_amount"
 	declineRefundPart   = "refund_partial"
-	declineRefundFailed = "refund_failed"
 	declineRefundDenied = "refund_denied"
 )
 
@@ -91,18 +91,40 @@ const (
 
 // refundMain runs the plan. A refund failing after an earlier leg went through
 // is refund_partial; a retry with the same event id replays the done legs
-// (Idempotency-Key is per event + leg + amount).
-func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
+// (Idempotency-Key is per event + leg + amount). A decline is said only when no
+// leg of this refund can have reached Teya, in this call or an earlier one
+// (refundlog.go); otherwise it is outcome_unknown, so nobody refunds again.
+func refundMain(b brokerAPI, clk clock, kv kvStore, ev event) (string, string) {
 	p := ev.Payload
 	legs, reason := planLegs(p)
 	if reason != "" {
 		return "", reason
 	}
+	if unsupportedCurrency(p.Currency) {
+		return "", declineCurrency
+	}
+	slot, before, err := claimRefund(kv, clk, ev.ID)
+	if err != nil {
+		logf("teya: refund not sent: %v", err)
+		if errors.Is(err, errRefundUnreadable) {
+			return "", declineUnknown // an earlier call may have been sent: we cannot see it
+		}
+		return "", declineRefundNotSent
+	}
+	if before == refundFailed {
+		return "", declineRefundDenied // Teya's final word on this refund: not asked again
+	}
+	sent := before != "" // a call of this refund may have reached Teya
+	mark := func(state string) {
+		if ok, err := putRefund(kv, clk, slot, refundHash(ev.ID), state); err != nil || !ok {
+			logf("teya: refund record not updated: %v", err) // it stays open: the safe side
+		}
+	}
 	done := 0
 	last := ""
 	for _, l := range legs {
 		req := map[string]any{
-			"idempotency_key":    idemKey("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
+			"idempotency_key":    refundKey(ev.ID, l),
 			"merchant_reference": shortRef("refund", ev.ID, l.ref, strconv.FormatInt(l.amount, 10)),
 			"transaction_ref":    l.ref, // the payment's gateway_payment_id
 			"amount_minor":       l.amount,
@@ -110,6 +132,7 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 		}
 		raw, ok := call(b, opRefund, req)
 		for i := 1; i < refundRepeats && ok && errCode(raw) == "" && refundStatus(raw) == "PENDING"; i++ {
+			sent = true
 			clk.sleep(refundWait)
 			raw, ok = call(b, opRefund, req)
 		}
@@ -118,7 +141,11 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 		case !ok:
 			fail = declineUnknown // a lost reply: the refund may have happened
 		case code != "":
-			fail = refundDecline(code)
+			if fail = refundDecline(code); sent {
+				fail = declineUnknown // true of this call only, not of the ones before
+			} else if fail != declineUnknown {
+				mark(refundClean) // refused at the very first call: nothing was sent
+			}
 		default:
 			var r struct {
 				Status string `json:"status"`
@@ -130,7 +157,13 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 			// Teya's refund words (sandbox-proven 2026-12-16): SUCCESS, FAILURE,
 			// PENDING; never the payment words.
 			case r.Status == "FAILURE":
-				fail = declineRefundFailed
+				switch fail = declineRefundDenied; {
+				case done > 0: // refund_partial below; the record stays open
+				case before != "" && len(legs) > 1:
+					fail = declineUnknown // an earlier call may have refunded a later part
+				default: // no other part was ever sent
+					mark(refundFailed)
+				}
 			case r.Status != "SUCCESS": // PENDING or unclear: money may move
 				fail = declineUnknown
 			default:
@@ -143,8 +176,10 @@ func refundMain(b brokerAPI, clk clock, ev event) (string, string) {
 			}
 			return "", fail
 		}
+		sent = true
 		done++
 	}
+	mark(refundDone)
 	if last == "" {
 		last = "refund-" + maskRef(legs[0].ref)
 	}
@@ -160,16 +195,20 @@ func refundStatus(raw []byte) string {
 	return r.Status
 }
 
+// refundDecline words a refusal for the till, which counts a refund as refused
+// only for the reasons on a fixed list (payment-provider-contract.md):
+// refund_denied = Teya refused it for good, refund_not_sent = nothing left the
+// till or the cloud. Everything else, also a code we do not know, is unknown.
 func refundDecline(code string) string {
 	switch code {
-	case "refund_denied", "card_required", "not_refundable", "foreign_payment", "no_dispatch":
+	case "refund_denied":
 		return declineRefundDenied
 	case "invalid_amount":
 		return declineBadRefundAmt // core's or the cloud's ceiling: nothing was sent
-	case "unauthorized", "unauthenticated":
-		return declineAuthFailed
-	case "device_role_forbidden", "not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
-		return code
+	case "foreign_payment", "no_dispatch", "unauthorized", "unauthenticated", "device_role_forbidden",
+		"not_onboarded", "not_configured", "disabled", "mode_mismatch", "provider_unavailable":
+		logf("teya: refund not sent: %s", code)
+		return declineRefundNotSent
 	}
-	return declineUnknown // offline/failed/5xx: never claim "failed" without proof
+	return declineUnknown // offline/failed/5xx: never claim a refusal without proof
 }
